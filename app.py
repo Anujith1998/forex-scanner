@@ -246,6 +246,7 @@ def analyze(pair: str, raw: pd.DataFrame, timeframe: str):
         "Entry": entry, "Stop": stop, "Target_1": target1, "Target_2": target2,
         "Risk_pips": stop_dist/ps, "Time": d.index[-1],
         "Chart": d[["close", "EMA20", "EMA50", "EMA200"]].tail(120),
+        "Raw": raw.tail(300).copy(),
     }
 
 def projection_model(raw: pd.DataFrame, horizon: int = 12):
@@ -461,21 +462,42 @@ def show_scan(tab, label, interval):
                 st.success(f"{a_count} high-quality setup(s) matched the scanner rules. Check trading costs, news and the live price before considering a trade.")
             else:
                 st.info("Some possible setups appeared, but none met the highest quality level. Treat them as watchlist candidates.")
-            st.subheader("Best-looking opportunities")
-            cards = st.columns(3)
-            for col, item in zip(cards, results[:3]):
-                with col:
-                    color = "good" if item["Signal"] == "BUY" else ("bad" if item["Signal"] == "SELL" else "")
-                    st.markdown(f"**{item['Pair']}** · <span class='{color}'>{item['Signal']}</span> · **{item['Grade']} · {item['Score']}/100 strength**", unsafe_allow_html=True)
-                    st.caption(item["Setup"])
-                    if item["Signal"] != "WAIT":
+            st.subheader("Top 3 trade picks · with prediction charts")
+            top_picks = actionable[:3]
+            if not top_picks:
+                st.info("No BUY or SELL setups are confirmed right now. Prediction charts will appear here when qualifying picks are found.")
+            else:
+                st.caption("Ranked by scanner rule-match score. Charts show completed OANDA candles, a statistical central projection and an ATR-scaled scenario range. These are scenarios, not guaranteed outcomes.")
+                cards = st.columns(len(top_picks))
+                for rank, (col, item) in enumerate(zip(cards, top_picks), start=1):
+                    with col:
+                        color = "good" if item["Signal"] == "BUY" else "bad"
+                        st.markdown(f"**#{rank} {item['Pair']}** · <span class='{color}'>{item['Signal']}</span>", unsafe_allow_html=True)
+                        st.markdown(f"**{item['Grade']} · {item['Score']}/100 strength**")
+                        st.caption(item["Setup"])
                         st.write(f"Entry: `{fmt_price(item['Pair'], item['Entry'])}`")
                         st.write(f"Stop: `{fmt_price(item['Pair'], item['Stop'])}`")
                         st.write(f"Target 1: `{fmt_price(item['Pair'], item['Target_1'])}`")
                         st.write(f"Target 2: `{fmt_price(item['Pair'], item['Target_2'])}`")
                         st.write(f"Stop distance: `{item['Risk_pips']:.1f} pips`")
-                    st.write(f"Buying/selling pressure: {item['Pressure']:.1f}/100")
-                    st.write(f"Typical movement per candle: {item['Typical_move_pips']:.1f} pips")
+                        st.write(f"Buying/selling pressure: {item['Pressure']:.1f}/100")
+                        st.write(f"Typical movement: {item['Typical_move_pips']:.1f} pips/candle")
+
+                for rank, item in enumerate(top_picks, start=1):
+                    with st.expander(f"#{rank} {item['Pair']} · {item['Signal']} · Open prediction chart", expanded=(rank == 1)):
+                        try:
+                            forecast = projection_model(item["Raw"], horizon=12)
+                            pfig = build_projection_chart(item["Raw"], forecast, item["Pair"], interval)
+                            st.plotly_chart(pfig, use_container_width=True, key=f"top_pick_projection_{interval}_{rank}_{item['Pair']}")
+                            pm1, pm2, pm3 = st.columns(3)
+                            pm1.metric("Projected central direction", "UP" if forecast["center"][-1] > forecast["price"] else ("DOWN" if forecast["center"][-1] < forecast["price"] else "FLAT"))
+                            pm2.metric("Historical direction hit rate", f"{forecast['hit_rate']:.1f}%" if forecast["hit_rate"] is not None else "Insufficient sample")
+                            pm3.metric("Validation forecasts", forecast["samples"])
+                            move_pips = abs(float(forecast["center"][-1]) - forecast["price"]) / pip_size(item["Pair"])
+                            st.caption(f"Central scenario move: approximately {move_pips:.1f} pips over {forecast['horizon']} candles. Historical validation is a past sample, not a future win probability.")
+                        except Exception as exc:
+                            st.warning(f"Prediction chart unavailable for {item['Pair']}: {exc}")
+
             rows = []
             for x in results:
                 rows.append({k: x[k] for k in ["Pair","Signal","Grade","Score","Setup","Price","Pressure","Typical_move_pips","Risk_pips","Time"]})

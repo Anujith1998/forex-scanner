@@ -49,13 +49,46 @@ st.markdown("""
 </div>
 """, unsafe_allow_html=True)
 
-def api_key_value():
-    typed = st.session_state.get("td_api_key", "").strip()
+def oanda_token_value():
+    typed = st.session_state.get("oanda_token", "").strip()
     try:
-        saved = st.secrets.get("TWELVE_DATA_API_KEY", "")
+        saved = st.secrets.get("OANDA_ACCESS_TOKEN", "")
     except Exception:
         saved = ""
     return typed or saved
+
+
+def oanda_environment_value():
+    try:
+        saved = st.secrets.get("OANDA_ENVIRONMENT", "practice")
+    except Exception:
+        saved = "practice"
+    selected = st.session_state.get("oanda_environment", saved)
+    return "live" if str(selected).lower() == "live" else "practice"
+
+
+def oanda_base_url(environment: str) -> str:
+    return "https://api-fxtrade.oanda.com" if environment == "live" else "https://api-fxpractice.oanda.com"
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def get_oanda_account_id(token: str, environment: str) -> str:
+    response = requests.get(
+        f"{oanda_base_url(environment)}/v3/accounts",
+        headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+        timeout=20,
+    )
+    if not response.ok:
+        try:
+            detail = response.json().get("errorMessage", response.text)
+        except Exception:
+            detail = response.text
+        raise RuntimeError(f"OANDA account lookup failed ({response.status_code}): {detail}")
+    accounts = response.json().get("accounts", [])
+    if not accounts:
+        raise RuntimeError("No OANDA v20 account was returned for this token.")
+    return str(accounts[0]["id"])
+
 
 def pip_size(pair: str) -> float:
     return 0.01 if pair.endswith("JPY") else 0.0001
@@ -64,29 +97,49 @@ def fmt_price(pair: str, value: float) -> str:
     return f"{value:.3f}" if pair.endswith("JPY") else f"{value:.5f}"
 
 @st.cache_data(ttl=60, show_spinner=False)
-def fetch_candles(pair: str, interval: str, api_key: str, outputsize: int = 300):
-    url = "https://api.twelvedata.com/time_series"
-    params = {
-        "symbol": pair,
-        "interval": interval,
-        "outputsize": outputsize,
-        "timezone": "UTC",
-        "format": "JSON",
-        "apikey": api_key,
-    }
-    response = requests.get(url, params=params, timeout=25)
-    response.raise_for_status()
-    payload = response.json()
-    if "values" not in payload:
-        message = payload.get("message") or payload.get("status") or str(payload)
-        raise RuntimeError(message)
-    df = pd.DataFrame(payload["values"])
+def fetch_candles(pair: str, interval: str, token: str, environment: str, outputsize: int = 300):
+    """Fetch completed OANDA candles; indicator calculations remain provider-independent."""
+    account_id = get_oanda_account_id(token, environment)
+    instrument = pair.replace("/", "_")
+    granularity = {"15min": "M15", "1day": "D"}.get(interval)
+    if granularity is None:
+        raise ValueError(f"Unsupported OANDA candle interval: {interval}")
+    url = f"{oanda_base_url(environment)}/v3/accounts/{account_id}/instruments/{instrument}/candles"
+    response = requests.get(
+        url,
+        headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+        params={"granularity": granularity, "count": min(int(outputsize), 5000), "price": "M"},
+        timeout=25,
+    )
+    if not response.ok:
+        try:
+            detail = response.json().get("errorMessage", response.text)
+        except Exception:
+            detail = response.text
+        raise RuntimeError(f"OANDA candle request failed ({response.status_code}): {detail}")
+    candles = response.json().get("candles", [])
+    rows = []
+    for candle in candles:
+        # Ignore the still-forming candle so indicators use closed bars only.
+        if not candle.get("complete"):
+            continue
+        mid = candle.get("mid", {})
+        rows.append({
+            "datetime": candle.get("time"),
+            "open": mid.get("o"),
+            "high": mid.get("h"),
+            "low": mid.get("l"),
+            "close": mid.get("c"),
+        })
+    if not rows:
+        raise RuntimeError(f"OANDA returned no completed candles for {instrument} ({granularity}). Check that the instrument is available on this account.")
+    df = pd.DataFrame(rows)
     df["datetime"] = pd.to_datetime(df["datetime"], utc=True, errors="coerce")
     for col in ["open", "high", "low", "close"]:
         df[col] = pd.to_numeric(df[col], errors="coerce")
     df = df.dropna(subset=["datetime", "open", "high", "low", "close"])
-    df = df.sort_values("datetime").set_index("datetime")
-    return df
+    return df.sort_values("datetime").set_index("datetime")
+
 
 def indicators(raw: pd.DataFrame) -> pd.DataFrame:
     d = raw.copy()
@@ -194,14 +247,14 @@ def analyze(pair: str, raw: pd.DataFrame, timeframe: str):
         "Chart": d[["close", "EMA20", "EMA50", "EMA200"]].tail(120),
     }
 
-def scan_pairs(pairs, interval, api_key, timeframe):
+def scan_pairs(pairs, interval, token, environment, timeframe):
     output, errors = [], []
     progress = st.progress(0, text="Connecting to market data…")
     status = st.empty()
     for i, pair in enumerate(pairs, 1):
-        status.write(f"Fetching {pair} ({i}/{len(pairs)}). The provider's free tier may enforce request limits.")
+        status.write(f"Fetching {pair} ({i}/{len(pairs)}) from OANDA…")
         try:
-            candles = fetch_candles(pair, interval, api_key)
+            candles = fetch_candles(pair, interval, token, environment)
             item = analyze(pair, candles, timeframe)
             if item:
                 output.append(item)
@@ -210,8 +263,6 @@ def scan_pairs(pairs, interval, api_key, timeframe):
         except Exception as exc:
             errors.append(f"{pair}: {exc}")
         progress.progress(i / len(pairs), text=f"Analysed {i}/{len(pairs)} pairs")
-        if i < len(pairs):
-            time.sleep(8.1)  # Stay under a typical 8-requests/minute free-tier limit.
     progress.empty()
     status.empty()
     output.sort(key=lambda x: (x["Signal"] != "WAIT", x["Score"]), reverse=True)
@@ -219,10 +270,19 @@ def scan_pairs(pairs, interval, api_key, timeframe):
 
 with st.sidebar:
     st.header("Scanner controls")
-    st.text_input("Twelve Data API key", type="password", key="td_api_key",
-                  help="Paste your API key. It is held only in this browser session unless you add it to Streamlit secrets.")
-    key = api_key_value()
-    st.caption("Data provider: Twelve Data")
+    st.caption("Market data provider: OANDA v20")
+    st.selectbox("OANDA environment", ["practice", "live"], index=1,
+                 format_func=lambda x: "Practice / demo" if x == "practice" else "Live account",
+                 key="oanda_environment",
+                 help="Set to Live because you use a live OANDA account. The scanner only reads market data and does not place orders.")
+    st.text_input("OANDA API access token", type="password", key="oanda_token",
+                  help="Paste your OANDA personal access token. Prefer Streamlit Secrets for a deployed app.")
+    token = oanda_token_value()
+    environment = oanda_environment_value()
+    if token:
+        st.caption("OANDA token entered · account ID will be detected automatically")
+    else:
+        st.caption("Add your OANDA live-account API token to enable market-data scans")
     st.divider()
     capital = st.number_input("Account capital (USD)", min_value=50.0, max_value=1000000.0,
                               value=500.0, step=50.0)
@@ -234,7 +294,7 @@ with st.sidebar:
     selected_pairs = PAIRS[:pair_count]
     st.caption("Each pair uses one API request per scan. Requests are spaced to reduce rate-limit errors.")
     st.divider()
-    st.caption("No broker connection or automatic order placement.")
+    st.caption("OANDA market-data connection only. No orders are placed by this scanner.")
 
 tab_intraday, tab_swing, tab_risk, tab_duration = st.tabs([
     "⚡ Intraday scanner", "📈 Swing scanner", "🧮 Position sizing", "⏳ Trade duration calculator"
@@ -244,7 +304,7 @@ def show_scan(tab, label, interval):
     with tab:
         st.subheader(label)
         interval_label = "15-minute candles" if interval == "15min" else "daily candles"
-        st.caption(f"Chart interval: {interval_label} · Up to 300 candles of history. Signals are watchlist ideas, not orders.")
+        st.caption(f"Chart interval: {interval_label} · Up to 300 completed OANDA candles. Signals are watchlist ideas, not orders.")
         with st.expander("Technical terms explained in simple language"):
             st.markdown("""
             - **RSI — buying/selling pressure:** A 0–100 reading showing which side has been stronger recently. It can show when a move is stretched, but it does not predict a reversal.
@@ -257,12 +317,15 @@ def show_scan(tab, label, interval):
             - **Target:** A planned price level where you may take profit. It is not guaranteed to be reached.
             - **A/B/C/D grade:** A summary of how many scanner rules agree. It is not a win rate or a probability of profit.
             """)
-        if not key:
-            st.warning("Add your Twelve Data API key in the sidebar to use the live currency scanner. The trading-time calculator works without an API key.")
+        if not token:
+            st.warning("Add your OANDA live-account API token in the sidebar to use the currency scanner. The trade-duration calculator works without an API token.")
             st.markdown("""
-            1. Create an account with [Twelve Data](https://twelvedata.com/).
-            2. Copy your API key.
-            3. Paste it into the password field in the sidebar.
+            1. Sign in to your existing [OANDA account](https://www.oanda.com/).
+            2. Open OANDA Hub → Trading Tools → OANDA API (or Manage API Access).
+            3. Generate and securely save your **live-account** API token.
+            4. Paste it into the password field and keep the environment set to **Live account**.
+
+            **Security:** Your API token is sensitive and can authorize account actions. Never share it in chat or commit it to GitHub. Prefer Streamlit Secrets.
             """)
             return
         c1, c2 = st.columns([1, 3])
@@ -275,7 +338,7 @@ def show_scan(tab, label, interval):
         if go:
             fetch_candles.clear()
             with st.spinner("Scanning selected currency pairs…"):
-                results, errors = scan_pairs(selected_pairs, interval, key, label)
+                results, errors = scan_pairs(selected_pairs, interval, token, environment, label)
             st.session_state[state_key] = results
             st.session_state[errors_key] = errors
             st.session_state[f"time_{interval}"] = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
@@ -347,7 +410,7 @@ def show_scan(tab, label, interval):
             st.download_button("Download scan CSV", csv, file_name=f"forex_{interval}_scan.csv",
                                mime="text/csv", key=f"csv_{interval}")
         elif errors:
-            st.warning("No scan results were produced. Check the API key, provider plan, and pair availability.")
+            st.warning("No scan results were produced. Check the OANDA token, account type, environment, and instrument availability.")
         if errors:
             with st.expander(f"Provider messages ({len(errors)})"):
                 for e in errors:
@@ -546,7 +609,7 @@ st.markdown("""
 <div class="note">
 <b>Important:</b> The A/B/C/D grade is a setup-strength score, not a win probability. Forex is leveraged and can lose more quickly than expected.
 The scanner does not yet account for your broker's exact spread, swaps, commissions, execution slippage, or all scheduled economic releases.
-Live-feed access and request limits depend on your Twelve Data account and subscription. Confirm that your account's FX entitlement is real-time before trading.
-No trades are placed and no broker account is connected.
+Market prices and spreads are specific to OANDA and may differ from other brokers. Check the selected account environment and confirm prices before trading.
+The scanner reads OANDA market data only; it does not place, modify or close orders.
 </div>
 """, unsafe_allow_html=True)

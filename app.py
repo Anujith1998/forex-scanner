@@ -8,6 +8,7 @@ import numpy as np
 import pandas as pd
 import requests
 import streamlit as st
+import plotly.graph_objects as go
 
 st.set_page_config(
     page_title="Forex Scanner Pro",
@@ -247,6 +248,104 @@ def analyze(pair: str, raw: pd.DataFrame, timeframe: str):
         "Chart": d[["close", "EMA20", "EMA50", "EMA200"]].tail(120),
     }
 
+def projection_model(raw: pd.DataFrame, horizon: int = 12):
+    """Create an ATR-scaled scenario projection and a rolling-origin directional backtest.
+
+    This is a transparent statistical model, not an AI guarantee or a probability of profit.
+    It uses only completed OHLC candles supplied by OANDA.
+    """
+    if raw is None or len(raw) < 220:
+        raise ValueError("At least 220 completed candles are required for the projection and validation.")
+    d = indicators(raw)
+    if len(d) < 30:
+        raise ValueError("Not enough clean indicator history to build a projection.")
+
+    last = d.iloc[-1]
+    price = float(last.close)
+    atr = float(last.ATR)
+    if not np.isfinite(atr) or atr <= 0:
+        raise ValueError("ATR is unavailable for this instrument/timeframe.")
+
+    # Blend short-term price drift with the EMA trend, then cap it to avoid
+    # extrapolating an unusually large candle indefinitely.
+    recent = d.close.pct_change().dropna().tail(8)
+    recent_drift = float(recent.mean() * price) if len(recent) else 0.0
+    ema_drift = float((last.EMA20 - last.EMA50) / 20.0)
+    drift = 0.65 * recent_drift + 0.35 * ema_drift
+    drift = float(np.clip(drift, -0.25 * atr, 0.25 * atr))
+
+    steps = np.arange(1, horizon + 1, dtype=float)
+    center = price + drift * steps
+    # Uncertainty expands with the square root of time; this is a scenario band,
+    # not a statistical confidence interval.
+    spread = 0.60 * atr * np.sqrt(steps)
+    upper = center + spread
+    lower = center - spread
+
+    # Rolling-origin validation: each forecast is generated from past candles only.
+    # Trend direction is inferred from a 20-candle least-squares slope.
+    closes = raw.close.astype(float).to_numpy()
+    eval_horizon = min(horizon, 12)
+    start = max(210, len(closes) - 150)
+    predictions, actuals, abs_errors = [], [], []
+    x = np.arange(20, dtype=float)
+    for idx in range(start, len(closes) - eval_horizon, 2):
+        window = closes[idx - 20:idx]
+        if len(window) != 20 or not np.isfinite(window).all():
+            continue
+        slope = float(np.polyfit(x, window, 1)[0])
+        future_return = float(closes[idx + eval_horizon] - closes[idx])
+        if abs(future_return) <= 1e-12:
+            continue
+        predictions.append(1 if slope > 0 else -1 if slope < 0 else 0)
+        actuals.append(1 if future_return > 0 else -1)
+        abs_errors.append(abs(future_return))
+
+    valid = [(a, b) for a, b in zip(predictions, actuals) if a != 0]
+    hit_rate = (sum(a == b for a, b in valid) / len(valid) * 100) if valid else None
+    return {
+        "price": price, "atr": atr, "drift": drift, "center": center,
+        "upper": upper, "lower": lower, "horizon": horizon,
+        "hit_rate": hit_rate, "samples": len(valid),
+        "eval_horizon": eval_horizon,
+        "mean_abs_move": float(np.mean(abs_errors)) if abs_errors else None,
+        "history": d.tail(120),
+    }
+
+
+def build_projection_chart(raw: pd.DataFrame, forecast: dict, pair: str, interval: str):
+    hist = raw.tail(100).copy()
+    ind = indicators(hist)
+    last_time = hist.index[-1]
+    step = timedelta(minutes=15) if interval == "15min" else timedelta(days=1)
+    future_times = [last_time + step * i for i in range(1, forecast["horizon"] + 1)]
+    fig = go.Figure()
+    fig.add_trace(go.Candlestick(
+        x=hist.index, open=hist.open, high=hist.high, low=hist.low, close=hist.close,
+        name="OANDA candles", increasing_line_color="#16a34a", decreasing_line_color="#ef4444"
+    ))
+    if len(ind):
+        fig.add_trace(go.Scatter(x=ind.index, y=ind.EMA20, name="EMA 20", line=dict(color="#f59e0b", width=1.2)))
+        fig.add_trace(go.Scatter(x=ind.index, y=ind.EMA50, name="EMA 50", line=dict(color="#8b5cf6", width=1.2)))
+    last_time = hist.index[-1]
+    start_x = [last_time] + future_times
+    center_y = [forecast["price"]] + list(forecast["center"])
+    upper_y = [forecast["price"]] + list(forecast["upper"])
+    lower_y = [forecast["price"]] + list(forecast["lower"])
+    fig.add_trace(go.Scatter(x=start_x, y=upper_y, mode="lines", line=dict(width=0), showlegend=False, hoverinfo="skip", name="Upper scenario"))
+    fig.add_trace(go.Scatter(x=start_x, y=lower_y, mode="lines", line=dict(width=0), fill="tonexty", fillcolor="rgba(59,130,246,0.13)", name="Scenario range", hoverinfo="skip"))
+    fig.add_trace(go.Scatter(x=start_x, y=center_y, mode="lines+markers", name="Central projection", line=dict(color="#38bdf8", width=3, dash="dash"), marker=dict(size=5)))
+    fig.add_hline(y=forecast["price"], line_dash="dot", line_color="gray", annotation_text="Last completed close")
+    fig.update_layout(
+        title=f"{pair} · OANDA candlesticks + {forecast['horizon']}-candle projection",
+        height=620, template="plotly_dark", xaxis_rangeslider_visible=False,
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
+        margin=dict(l=15, r=15, t=75, b=15),
+        yaxis_title="Price", hovermode="x unified"
+    )
+    return fig
+
+
 def scan_pairs(pairs, interval, token, environment, timeframe):
     output, errors = [], []
     progress = st.progress(0, text="Connecting to market data…")
@@ -296,8 +395,8 @@ with st.sidebar:
     st.divider()
     st.caption("OANDA market-data connection only. No orders are placed by this scanner.")
 
-tab_intraday, tab_swing, tab_risk, tab_duration = st.tabs([
-    "⚡ Intraday scanner", "📈 Swing scanner", "🧮 Position sizing", "⏳ Trade duration calculator"
+tab_intraday, tab_swing, tab_risk, tab_duration, tab_prediction = st.tabs([
+    "⚡ Intraday scanner", "📈 Swing scanner", "🧮 Position sizing", "⏳ Trade duration calculator", "🔮 Pro prediction engine"
 ])
 
 def show_scan(tab, label, interval):
@@ -434,6 +533,55 @@ with tab_risk:
         st.caption(f"With {risk_pct:.2f}% risk, the planned loss at the stop is about ${risk_amount:.2f}. Real costs and currency conversion can change the result.")
     else:
         st.info("The value of a pip for this pair changes with the exchange rate. This basic calculator does not yet calculate that conversion. Check the pip value with your broker before placing a trade.")
+
+
+# Pro prediction chart engine: separate from the existing signal rules and calculators.
+with tab_prediction:
+    st.subheader("Pro prediction chart engine")
+    st.caption("Candlestick history, a central statistical projection, expanding bullish/bearish scenarios, and rolling-origin historical validation.")
+    if not token:
+        st.warning("Add your OANDA live-account API token in the sidebar to use the prediction engine.")
+    else:
+        pc1, pc2, pc3 = st.columns(3)
+        with pc1:
+            pred_pair = st.selectbox("Prediction currency pair", PAIRS, index=0, key="prediction_pair")
+        with pc2:
+            pred_interval_label = st.selectbox("Prediction timeframe", ["15-minute", "Daily"], key="prediction_tf")
+            pred_interval = "15min" if pred_interval_label == "15-minute" else "1day"
+        with pc3:
+            pred_horizon = st.slider("Projection length (candles)", 4, 24, 12, key="prediction_horizon")
+        st.info("The projection is a scenario tool, not a guaranteed price target or a trade signal. It does not place orders.")
+        if st.button("Generate pro projection", type="primary", key="generate_projection"):
+            with st.spinner("Loading completed OANDA candles and validating the model…"):
+                try:
+                    projection_raw = fetch_candles(pred_pair, pred_interval, token, environment, outputsize=500)
+                    projection_result = projection_model(projection_raw, pred_horizon)
+                    st.session_state["latest_projection"] = {
+                        "pair": pred_pair, "interval": pred_interval,
+                        "raw": projection_raw, "result": projection_result,
+                    }
+                    st.session_state["projection_error"] = None
+                except Exception as exc:
+                    st.session_state["projection_error"] = str(exc)
+        if st.session_state.get("projection_error"):
+            st.error("Projection could not be generated: " + st.session_state["projection_error"])
+        projection_state = st.session_state.get("latest_projection")
+        if projection_state:
+            f = projection_state["result"]
+            st.caption(f"Latest projection: {projection_state['pair']} · {'15-minute' if projection_state['interval']=='15min' else 'Daily'} candles · based on {len(projection_state['raw'])} completed candles")
+            if projection_state["pair"] != pred_pair or projection_state["interval"] != pred_interval:
+                st.warning("The displayed projection belongs to the last generated pair/timeframe. Press Generate pro projection to refresh it for the current selection.")
+            m1, m2, m3, m4 = st.columns(4)
+            m1.metric("Last completed close", fmt_price(projection_state["pair"], f["price"]))
+            m2.metric("ATR per candle", f"{f['atr']/pip_size(projection_state['pair']):.1f} pips")
+            m3.metric("Projection horizon", f"{f['horizon']} candles")
+            m4.metric("Historical directional hit rate", f"{f['hit_rate']:.1f}%" if f["hit_rate"] is not None else "Not enough samples", help="Walk-forward historical direction checks; not a probability of profit.")
+            fig = build_projection_chart(projection_state["raw"], f, projection_state["pair"], projection_state["interval"])
+            st.plotly_chart(fig, use_container_width=True)
+            direction = "upward" if f["center"][-1] > f["price"] else "downward" if f["center"][-1] < f["price"] else "flat"
+            st.write(f"**Central scenario:** {direction} drift of approximately {abs(f['center'][-1]-f['price'])/pip_size(projection_state['pair']):.1f} pips by the final projected candle.")
+            st.write(f"**Validation sample:** {f['samples']} past rolling-origin forecasts, each checked over {f['eval_horizon']} candles.")
+            st.caption("The shaded band is an ATR-scaled scenario range, not a confidence interval. Historical hit rate measures directional calls in this sample only; it does not predict future win rate or account for spread, slippage, news, or execution.")
 
 
 # Trade-duration calculator: estimates a rough holding-time range from the target distance

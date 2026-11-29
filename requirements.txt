@@ -1,5 +1,1 @@
-streamlit
-numpy
-pandas
-requests
-plotly
+streamlit\npandas\nnumpy\nrequests\nplotly\n

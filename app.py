@@ -424,7 +424,8 @@ def projection_model(raw: pd.DataFrame, horizon: int = 12):
     }
 
 
-def build_projection_chart(raw: pd.DataFrame, forecast: dict, pair: str, interval: str):
+def build_projection_chart(raw: pd.DataFrame, forecast: dict, pair: str, interval: str, trade_plan: dict | None = None):
+    """Show price history, forecast scenarios and the selected trade's actual plan levels."""
     hist = raw.tail(100).copy()
     ind = indicators(hist)
     last_time = hist.index[-1]
@@ -436,23 +437,64 @@ def build_projection_chart(raw: pd.DataFrame, forecast: dict, pair: str, interva
         name="OANDA candles", increasing_line_color="#16a34a", decreasing_line_color="#ef4444"
     ))
     if len(ind):
-        fig.add_trace(go.Scatter(x=ind.index, y=ind.EMA20, name="EMA 20", line=dict(color="#f59e0b", width=1.2)))
-        fig.add_trace(go.Scatter(x=ind.index, y=ind.EMA50, name="EMA 50", line=dict(color="#8b5cf6", width=1.2)))
-    last_time = hist.index[-1]
+        fig.add_trace(go.Scatter(x=ind.index, y=ind.EMA20, name="EMA 20", line=dict(color="#f59e0b", width=1.3)))
+        fig.add_trace(go.Scatter(x=ind.index, y=ind.EMA50, name="EMA 50", line=dict(color="#8b5cf6", width=1.3)))
+
     start_x = [last_time] + future_times
     center_y = [forecast["price"]] + list(forecast["center"])
     upper_y = [forecast["price"]] + list(forecast["upper"])
     lower_y = [forecast["price"]] + list(forecast["lower"])
-    fig.add_trace(go.Scatter(x=start_x, y=upper_y, mode="lines", line=dict(width=0), showlegend=False, hoverinfo="skip", name="Upper scenario"))
-    fig.add_trace(go.Scatter(x=start_x, y=lower_y, mode="lines", line=dict(width=0), fill="tonexty", fillcolor="rgba(59,130,246,0.13)", name="Scenario range", hoverinfo="skip"))
-    fig.add_trace(go.Scatter(x=start_x, y=center_y, mode="lines+markers", name="Central projection", line=dict(color="#38bdf8", width=3, dash="dash"), marker=dict(size=5)))
-    fig.add_hline(y=forecast["price"], line_dash="dot", line_color="gray", annotation_text="Last completed close")
+    fig.add_trace(go.Scatter(x=start_x, y=upper_y, mode="lines", line=dict(width=0),
+                             showlegend=False, hoverinfo="skip", name="Upper scenario"))
+    fig.add_trace(go.Scatter(x=start_x, y=lower_y, mode="lines", line=dict(width=0),
+                             fill="tonexty", fillcolor="rgba(59,130,246,0.16)",
+                             name="Forecast range", hoverinfo="skip"))
+    fig.add_trace(go.Scatter(x=start_x, y=center_y, mode="lines+markers",
+                             name="Central projection",
+                             line=dict(color="#38bdf8", width=3, dash="dash"), marker=dict(size=5)))
+    fig.add_hline(y=forecast["price"], line_dash="dot", line_color="#9ca3af",
+                  annotation_text="Last completed close", annotation_position="top left")
+
+    # Mark recent 20-candle support and resistance, excluding the current candle.
+    sr = hist.iloc[:-1].tail(20)
+    if not sr.empty:
+        support = float(sr["low"].min())
+        resistance = float(sr["high"].max())
+        fig.add_hline(y=support, line_dash="dot", line_color="#a78bfa", opacity=0.8,
+                      annotation_text=f"Support · {fmt_price(pair, support)}", annotation_position="bottom left")
+        fig.add_hline(y=resistance, line_dash="dot", line_color="#a78bfa", opacity=0.8,
+                      annotation_text=f"Resistance · {fmt_price(pair, resistance)}", annotation_position="top left")
+
+    # Overlay actionable levels for the selected BUY/SELL candidate.
+    signal = "WAIT"
+    if trade_plan:
+        signal = str(trade_plan.get("Signal", "WAIT"))
+        level_specs = [
+            ("Entry", "Entry", "#facc15", "solid"),
+            ("Stop", "Stop loss", "#fb7185", "dash"),
+            ("Target_1", "TP1", "#4ade80", "dash"),
+            ("Target_2", "TP2", "#22c55e", "dash"),
+            ("Target_3", "TP3", "#16a34a", "dash"),
+        ]
+        for key, label, line_color, dash in level_specs:
+            value = trade_plan.get(key)
+            try:
+                level = float(value)
+            except (TypeError, ValueError):
+                continue
+            if np.isfinite(level):
+                fig.add_hline(y=level, line_dash=dash, line_color=line_color, line_width=1.8,
+                              annotation_text=f"{label} · {fmt_price(pair, level)}",
+                              annotation_position="right")
+
+    title_suffix = f"{signal} trade plan" if signal in {"BUY", "SELL"} else "market scenario"
     fig.update_layout(
-        title=f"{pair} · OANDA candlesticks + {forecast['horizon']}-candle projection",
-        height=620, template="plotly_dark", xaxis_rangeslider_visible=False,
+        title=f"{pair} · {title_suffix} + {forecast['horizon']}-candle projection",
+        height=700, template="plotly_dark", xaxis_rangeslider_visible=False,
         legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
-        margin=dict(l=15, r=15, t=75, b=15),
-        yaxis_title="Price", hovermode="x unified"
+        margin=dict(l=20, r=145, t=85, b=20),
+        yaxis_title="Price", hovermode="x unified",
+        xaxis_title="OANDA completed candles → projected candles",
     )
     return fig
 
@@ -952,7 +994,7 @@ def show_scan(tab, label: str, interval: str, pairs: list, state_id: str):
                     with st.expander("Prediction chart and model validation", expanded=(rank == 1)):
                         try:
                             forecast = projection_model(item["Raw"], horizon=12)
-                            pfig = build_projection_chart(item["Raw"], forecast, item["Pair"], interval)
+                            pfig = build_projection_chart(item["Raw"], forecast, item["Pair"], interval, trade_plan=item)
                             st.plotly_chart(pfig, use_container_width=True, key=f"projection_{state_id}_{rank}_{item['Pair']}")
                             pm1, pm2, pm3 = st.columns(3)
                             pm1.metric("Central scenario", "UP" if forecast["center"][-1] > forecast["price"] else ("DOWN" if forecast["center"][-1] < forecast["price"] else "FLAT"))

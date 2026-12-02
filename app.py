@@ -3,6 +3,9 @@ from __future__ import annotations
 from datetime import datetime, timezone, timedelta, time as clock_time
 from zoneinfo import ZoneInfo
 import time
+import json
+import os
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -50,13 +53,115 @@ st.markdown("""
 </div>
 """, unsafe_allow_html=True)
 
+# API credentials are saved outside the project folder so they are not accidentally
+# committed with app.py. When the optional `keyring` package is installed, credentials
+# use the operating-system credential store; otherwise a user-profile JSON file is used.
+CREDENTIAL_DIR = Path.home() / ".forex_scanner_pro"
+CREDENTIAL_FILE = CREDENTIAL_DIR / "credentials.json"
+KEYRING_SERVICE = "ForexScannerPro"
+
+
+def _read_local_credentials() -> dict:
+    try:
+        if CREDENTIAL_FILE.exists():
+            data = json.loads(CREDENTIAL_FILE.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+    return {}
+
+
+def get_saved_credential(name: str) -> str:
+    try:
+        import keyring  # Optional dependency; uses Windows Credential Manager / OS keychain.
+        value = keyring.get_password(KEYRING_SERVICE, name)
+        if value:
+            return value.strip()
+    except Exception:
+        pass
+    return str(_read_local_credentials().get(name, "")).strip()
+
+
+def save_credential(name: str, value: str) -> str:
+    value = str(value).strip()
+    if not value:
+        raise ValueError("Enter an API key before saving.")
+    try:
+        import keyring
+        keyring.set_password(KEYRING_SERVICE, name, value)
+        if keyring.get_password(KEYRING_SERVICE, name) == value:
+            return "operating-system credential store"
+    except Exception:
+        pass
+    CREDENTIAL_DIR.mkdir(parents=True, exist_ok=True)
+    data = _read_local_credentials()
+    data[name] = value
+    temporary = CREDENTIAL_FILE.with_suffix(".tmp")
+    temporary.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    try:
+        os.chmod(temporary, 0o600)
+    except OSError:
+        pass
+    temporary.replace(CREDENTIAL_FILE)
+    try:
+        os.chmod(CREDENTIAL_FILE, 0o600)
+    except OSError:
+        pass
+    return "local user-profile file (not encrypted; keep your computer account protected)"
+
+
+def delete_credential(name: str) -> None:
+    try:
+        import keyring
+        keyring.delete_password(KEYRING_SERVICE, name)
+    except Exception:
+        pass
+    data = _read_local_credentials()
+    if name in data:
+        data.pop(name, None)
+        if data:
+            CREDENTIAL_DIR.mkdir(parents=True, exist_ok=True)
+            CREDENTIAL_FILE.write_text(json.dumps(data, indent=2), encoding="utf-8")
+            try:
+                os.chmod(CREDENTIAL_FILE, 0o600)
+            except OSError:
+                pass
+        else:
+            try:
+                CREDENTIAL_FILE.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def forget_oanda_key():
+    delete_credential("oanda_token")
+    st.session_state["oanda_token"] = ""
+
+
+def forget_narwhal_key():
+    delete_credential("narwhal_api_key")
+    st.session_state["narwhal_api_key"] = ""
+
+
+def _streamlit_secret(name: str) -> str:
+    try:
+        return str(st.secrets.get(name, "")).strip()
+    except Exception:
+        return ""
+
+
 def oanda_token_value():
     typed = st.session_state.get("oanda_token", "").strip()
-    try:
-        saved = st.secrets.get("OANDA_ACCESS_TOKEN", "")
-    except Exception:
-        saved = ""
-    return typed or saved
+    return (typed or os.getenv("OANDA_ACCESS_TOKEN", "").strip()
+            or _streamlit_secret("OANDA_ACCESS_TOKEN")
+            or get_saved_credential("oanda_token"))
+
+
+def narwhal_token_value():
+    typed = st.session_state.get("narwhal_api_key", "").strip()
+    return (typed or os.getenv("NARWHAL_API_KEY", "").strip()
+            or _streamlit_secret("NARWHAL_API_KEY")
+            or get_saved_credential("narwhal_api_key"))
 
 
 def oanda_environment_value():
@@ -92,9 +197,13 @@ def get_oanda_account_id(token: str, environment: str) -> str:
 
 
 def pip_size(pair: str) -> float:
+    if pair == "XAU/USD":
+        return 0.01  # $0.01 price increment for display; broker contract sizing is separate.
     return 0.01 if pair.endswith("JPY") else 0.0001
 
 def fmt_price(pair: str, value: float) -> str:
+    if pair == "XAU/USD":
+        return f"{value:.2f}"
     return f"{value:.3f}" if pair.endswith("JPY") else f"{value:.5f}"
 
 @st.cache_data(ttl=60, show_spinner=False)
@@ -232,23 +341,24 @@ def analyze(pair: str, raw: pd.DataFrame, timeframe: str):
     stop_dist = 1.5 * atr
     if direction == "BUY":
         entry, stop = price, price - stop_dist
-        target1, target2 = price + 2*stop_dist, price + 3*stop_dist
+        target1, target2, target3 = price + 2*stop_dist, price + 3*stop_dist, price + 4*stop_dist
     elif direction == "SELL":
         entry, stop = price, price + stop_dist
-        target1, target2 = price - 2*stop_dist, price - 3*stop_dist
+        target1, target2, target3 = price - 2*stop_dist, price - 3*stop_dist, price - 4*stop_dist
     else:
-        entry = stop = target1 = target2 = np.nan
+        entry = stop = target1 = target2 = target3 = np.nan
 
     ps = pip_size(pair)
     return {
         "Pair": pair, "Signal": direction, "Grade": grade, "Score": int(score),
         "Setup": setup, "Price": price, "Pressure": rsi, "Typical_move_pips": atr/ps,
-        "Entry": entry, "Stop": stop, "Target_1": target1, "Target_2": target2,
+        "Entry": entry, "Stop": stop, "Target_1": target1, "Target_2": target2, "Target_3": target3,
         "Risk_pips": stop_dist/ps, "Time": d.index[-1],
         "Chart": d[["close", "EMA20", "EMA50", "EMA200"]].tail(120),
         "Raw": raw.tail(300).copy(),
     }
 
+@st.cache_data(ttl=120, show_spinner=False)
 def projection_model(raw: pd.DataFrame, horizon: int = 12):
     """Create an ATR-scaled scenario projection and a rolling-origin directional backtest.
 
@@ -368,418 +478,525 @@ def scan_pairs(pairs, interval, token, environment, timeframe):
     output.sort(key=lambda x: (x["Signal"] != "WAIT", x["Score"]), reverse=True)
     return output, errors
 
+# Narwhal calendar: currency codes mapped to Narwhal's ISO alpha-3 country filters.
+CURRENCY_COUNTRY = {
+    "USD": "USA", "CAD": "CAN", "GBP": "GBR", "EUR": "EMU",
+    "JPY": "JPN", "CHF": "CHE", "AUD": "AUS", "NZD": "NZL",
+}
+ALL_CALENDAR_COUNTRIES = tuple(sorted(set(CURRENCY_COUNTRY.values())))
+GOLD_INSTRUMENT = "XAU/USD"
+LOCAL_TZ = ZoneInfo("America/Toronto")
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def fetch_narwhal_calendar(api_key: str, countries: tuple, start_date: str, end_date: str):
+    """Fetch one shared calendar snapshot; the same cached payload serves all scan tabs."""
+    url = "https://api.narwhalapi.com/v1/economics/calendar"
+    params = [("countries", country) for country in countries]
+    params.extend([("start_date", start_date), ("end_date", end_date), ("limit", "100")])
+    headers = {"Authorization": f"Bearer {api_key}", "Accept": "application/json"}
+    releases = []
+    cursor = None
+    for _ in range(3):  # Normally one request; page only if the API reports more results.
+        page_params = list(params)
+        if cursor:
+            page_params.append(("cursor", cursor))
+        response = requests.get(url, headers=headers, params=page_params, timeout=20)
+        if response.status_code == 401:
+            raise RuntimeError("Narwhal rejected this API key (401). Check or replace the saved key.")
+        if response.status_code == 402:
+            raise RuntimeError("Narwhal account has no remaining API credit (402). Check its dashboard.")
+        if response.status_code == 429:
+            raise RuntimeError("Narwhal rate limit reached (429). Wait before refreshing the calendar.")
+        if not response.ok:
+            raise RuntimeError(f"Narwhal calendar request failed ({response.status_code}): {response.text[:300]}")
+        payload = response.json()
+        releases.extend(payload.get("releases", []))
+        cursor = payload.get("next_cursor")
+        if not cursor:
+            break
+    return releases
+
+
+def currencies_for_instrument(instrument: str) -> set:
+    if instrument == GOLD_INSTRUMENT:
+        return {"USD"}
+    return set(instrument.split("/"))
+
+
+def relevant_releases(instrument: str, releases: list) -> list:
+    countries = {CURRENCY_COUNTRY[c] for c in currencies_for_instrument(instrument) if c in CURRENCY_COUNTRY}
+    selected = [r for r in releases if r.get("country") in countries and r.get("status") != "cancelled"]
+    def sort_key(release):
+        if release.get("at"):
+            try:
+                return pd.Timestamp(release["at"]).timestamp()
+            except Exception:
+                pass
+        between = release.get("between") or []
+        date_value = release.get("date") or (between[0] if between else None) or release.get("by") or "9999-12-31"
+        try:
+            return pd.Timestamp(date_value).timestamp()
+        except Exception:
+            return float("inf")
+    return sorted(selected, key=sort_key)
+
+
+def release_local_time(release: dict) -> str:
+    if release.get("at"):
+        try:
+            when = pd.Timestamp(release["at"]).to_pydatetime()
+            if when.tzinfo is None:
+                when = when.replace(tzinfo=timezone.utc)
+            return when.astimezone(LOCAL_TZ).strftime("%b %d · %I:%M %p %Z")
+        except Exception:
+            return str(release.get("at"))
+    if release.get("date"):
+        return f"{release['date']} · time not supplied"
+    if release.get("between"):
+        span = release["between"]
+        return f"Date window: {span[0]} to {span[-1]} · exact day/time not supplied"
+    if release.get("by"):
+        return f"Deadline: by {release['by']} · exact time not supplied"
+    return "Publisher has not supplied a date/time"
+
+
+def event_minutes_from_now(release: dict):
+    if not release.get("at"):
+        return None
+    try:
+        event_time = pd.Timestamp(release["at"]).to_pydatetime()
+        if event_time.tzinfo is None:
+            event_time = event_time.replace(tzinfo=timezone.utc)
+        return (event_time - datetime.now(timezone.utc)).total_seconds() / 60
+    except Exception:
+        return None
+
+
+def release_importance(release: dict) -> str:
+    supplied = str(release.get("importance", "")).lower()
+    if supplied in {"high", "medium", "low"}:
+        return supplied
+    # Fallback based on Narwhal's documented topic-to-importance rules.
+    topic = str(release.get("topic", "")).lower()
+    high_topics = {"policy_rate", "consumer_prices", "gdp", "labour_force", "employment"}
+    medium_topics = {
+        "producer_prices", "jobless_claims", "wages", "industrial_production",
+        "manufacturing", "services", "retail_sales", "merchandise_trade",
+        "balance_of_payments", "consumer_confidence", "business_confidence", "policy_minutes"
+    }
+    if topic in high_topics:
+        return "high"
+    if topic in medium_topics:
+        return "medium"
+    return "low"
+
+
+def event_countdown_text(release: dict) -> str:
+    minutes = event_minutes_from_now(release)
+    if minutes is None:
+        return ""
+    if minutes >= 0:
+        total = int(minutes)
+        if total >= 1440:
+            return f"in {total // 1440}d {(total % 1440) // 60}h"
+        if total >= 60:
+            return f"in {total // 60}h {total % 60}m"
+        return f"in {total}m"
+    elapsed = int(abs(minutes))
+    if elapsed >= 60:
+        return f"released {elapsed // 60}h {elapsed % 60}m ago"
+    return f"released {elapsed}m ago"
+
+
+def event_values_text(release: dict) -> str:
+    values = release.get("values") or []
+    parts = []
+    for value in values[:2]:
+        fields = []
+        for key, label in (("actual", "Actual"), ("consensus", "Forecast"), ("previous", "Previous")):
+            if value.get(key) is not None:
+                fields.append(f"{label}: {value[key]}")
+        if fields:
+            parts.append(" · ".join(fields))
+    return " | ".join(parts)
+
+
+def pair_news_status(instrument: str, releases: list) -> tuple[str, list]:
+    matched = relevant_releases(instrument, releases)
+    now_window = []
+    for item in matched:
+        minutes = event_minutes_from_now(item)
+        importance = release_importance(item)
+        if minutes is None:
+            continue
+        # Short caution windows around scheduled releases; this is a risk flag, not a direction call.
+        before, after = (45, 15) if importance == "high" else (20, 10) if importance == "medium" else (0, 0)
+        if -after <= minutes <= before:
+            now_window.append(item)
+    if now_window:
+        high = any(release_importance(x) == "high" for x in now_window)
+        return ("HIGH-IMPACT EVENT WINDOW" if high else "EVENT WINDOW", now_window)
+    today = datetime.now(timezone.utc).date().isoformat()
+    high_today_no_time = [x for x in matched if release_importance(x) == "high"
+                          and x.get("date") == today and not x.get("at")]
+    if high_today_no_time:
+        return ("High-impact release today (publisher did not supply a time)", high_today_no_time[:3])
+    high_upcoming = [x for x in matched if release_importance(x) == "high"
+                     and event_minutes_from_now(x) is not None and event_minutes_from_now(x) > 0]
+    if high_upcoming:
+        return ("High-impact event upcoming", high_upcoming[:3])
+    return ("No immediate high-impact event identified", [])
+
+
+def render_pair_news(instrument: str, api_key: str, releases: list | None = None):
+    st.markdown(f"**Economic news affecting {instrument}**")
+    if not api_key:
+        st.info("Add and save your Narwhal API key in the sidebar to show economic-calendar events.")
+        return
+    if releases is None:
+        try:
+            today = datetime.now(timezone.utc).date()
+            releases = fetch_narwhal_calendar(
+                api_key, ALL_CALENDAR_COUNTRIES,
+                today.isoformat(), (today + timedelta(days=14)).isoformat()
+            )
+        except Exception as exc:
+            st.warning(f"Economic calendar unavailable: {exc}")
+            return
+    matched = relevant_releases(instrument, releases)
+    status, caution_events = pair_news_status(instrument, releases)
+    if caution_events:
+        labels = ", ".join(f"{x.get('name', 'Economic release')} ({release_importance(x)})" for x in caution_events[:2])
+        st.warning(f"{status}: {labels}. Consider avoiding a fresh entry until volatility settles.")
+    else:
+        st.caption(status)
+    if not matched:
+        st.caption("No matching releases were returned for this instrument in the current 14-day calendar window.")
+        return
+    shown = 0
+    for release in matched:
+        mins = event_minutes_from_now(release)
+        # Keep upcoming events and very recent published events visible; do not invent times for date-only records.
+        if mins is not None and mins < -30 and release.get("status") != "published":
+            continue
+        if release.get("date") and release.get("date") < datetime.now(timezone.utc).date().isoformat():
+            continue
+        importance = release_importance(release).upper()
+        basis = " · indicative date" if release.get("date_basis") == "indicative" else ""
+        details = event_values_text(release)
+        countdown = event_countdown_text(release)
+        countdown_label = f" · {countdown}" if countdown else ""
+        title = f"{importance} · {release.get('name', 'Economic release')} · {release_local_time(release)}{countdown_label}{basis}"
+        st.write(title)
+        if details:
+            st.caption(details)
+        if release.get("notice"):
+            st.caption(str(release["notice"]))
+        shown += 1
+        if shown >= 6:
+            break
+    if shown == 0:
+        st.caption("No upcoming timed releases in the current calendar window. Date-only notices may still appear above when scheduled for today.")
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def fetch_quote_to_usd(token: str, environment: str, quote_currency: str) -> float:
+    """Return USD value of one unit of quote currency using OANDA pricing."""
+    if quote_currency == "USD":
+        return 1.0
+    account_id = get_oanda_account_id(token, environment)
+    candidates = [f"{quote_currency}_USD", f"USD_{quote_currency}"]
+    response = requests.get(
+        f"{oanda_base_url(environment)}/v3/accounts/{account_id}/pricing",
+        headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+        params={"instruments": ",".join(candidates)}, timeout=15
+    )
+    if not response.ok:
+        raise RuntimeError(f"OANDA conversion-rate lookup failed ({response.status_code}).")
+    prices = response.json().get("prices", [])
+    mids = {}
+    for price in prices:
+        instrument = price.get("instrument", "").replace("_", "/")
+        try:
+            bid = float(price.get("bids", [{}])[0].get("price"))
+            ask = float(price.get("asks", [{}])[0].get("price"))
+            mids[instrument] = (bid + ask) / 2
+        except Exception:
+            continue
+    direct = f"{quote_currency}/USD"
+    inverse = f"USD/{quote_currency}"
+    if direct in mids and mids[direct] > 0:
+        return mids[direct]
+    if inverse in mids and mids[inverse] > 0:
+        return 1.0 / mids[inverse]
+    raise RuntimeError(f"OANDA did not return a conversion quote for {quote_currency}/USD.")
+
+
+def estimate_position_size(instrument: str, entry: float, stop: float, risk_cash: float,
+                           token: str, environment: str):
+    if instrument == GOLD_INSTRUMENT:
+        raise RuntimeError("Gold contract/units can differ by broker account. Use the USD risk amount and confirm XAU/USD unit specifications in OANDA before sizing.")
+    quote_currency = instrument.split("/")[1]
+    quote_to_usd = fetch_quote_to_usd(token, environment, quote_currency)
+    loss_per_unit_usd = abs(entry - stop) * quote_to_usd
+    if loss_per_unit_usd <= 0:
+        raise RuntimeError("Stop distance is not valid.")
+    units = risk_cash / loss_per_unit_usd
+    return units, units / 100000.0
+
+
+def estimated_duration_text(item: dict, interval: str) -> str:
+    distance = abs(float(item["Target_1"]) - float(item["Entry"]))
+    usual_move = float(item["Typical_move_pips"]) * pip_size(item["Pair"])
+    if distance <= 0 or usual_move <= 0:
+        return "Unavailable"
+    # Planning convention: assume only 25–75% of typical candle movement is progress toward target.
+    middle_bars = distance / (usual_move * 0.50)
+    minutes_per_candle = 15 if interval == "15min" else 1440
+    total_minutes = middle_bars * minutes_per_candle
+    if interval == "1day":
+        return f"about {middle_bars:.1f} trading days (middle scenario)"
+    if total_minutes < 60:
+        return f"about {total_minutes:.0f} minutes (middle scenario)"
+    return f"about {total_minutes / 60:.1f} trading hours (middle scenario)"
+
+
 with st.sidebar:
     st.header("Scanner controls")
-    st.caption("Market data provider: OANDA v20")
+    st.caption("Market data provider: OANDA v20 · Economic calendar: Narwhal API")
     st.selectbox("OANDA environment", ["practice", "live"], index=1,
                  format_func=lambda x: "Practice / demo" if x == "practice" else "Live account",
                  key="oanda_environment",
-                 help="Set to Live because you use a live OANDA account. The scanner only reads market data and does not place orders.")
+                 help="The scanner reads market data only. It does not place orders.")
     st.text_input("OANDA API access token", type="password", key="oanda_token",
-                  help="Paste your OANDA personal access token. Prefer Streamlit Secrets for a deployed app.")
+                  help="Paste your OANDA personal access token. Save it below to reuse it after restarting.")
     token = oanda_token_value()
     environment = oanda_environment_value()
+    save_col, delete_col = st.columns(2)
+    with save_col:
+        if st.button("Save OANDA key", use_container_width=True, key="save_oanda_key"):
+            try:
+                location = save_credential("oanda_token", st.session_state.get("oanda_token", ""))
+                st.success(f"OANDA key saved in your {location}.")
+                st.rerun()
+            except Exception as exc:
+                st.error(str(exc))
+    with delete_col:
+        st.button("Forget OANDA", use_container_width=True, key="delete_oanda_key", on_click=forget_oanda_key)
     if token:
-        st.caption("OANDA token entered · account ID will be detected automatically")
+        st.caption("OANDA key available · account ID detected automatically")
     else:
-        st.caption("Add your OANDA live-account API token to enable market-data scans")
+        st.caption("Enter and save your OANDA live-account API token to enable market-data scans.")
+
+    st.divider()
+    st.subheader("Economic calendar")
+    st.text_input("Narwhal API key", type="password", key="narwhal_api_key",
+                  help="Enter once and save. The scanner uses it for scheduled economic releases.")
+    narwhal_key = narwhal_token_value()
+    nsave, ndelete = st.columns(2)
+    with nsave:
+        if st.button("Save news key", use_container_width=True, key="save_narwhal_key"):
+            try:
+                location = save_credential("narwhal_api_key", st.session_state.get("narwhal_api_key", ""))
+                st.success(f"Narwhal key saved in your {location}.")
+                st.rerun()
+            except Exception as exc:
+                st.error(str(exc))
+    with ndelete:
+        st.button("Forget news key", use_container_width=True, key="delete_narwhal_key", on_click=forget_narwhal_key)
+    st.caption("Narwhal calendar is cached for 10 minutes and shared across all scan sections.")
+
     st.divider()
     capital = st.number_input("Account capital (USD)", min_value=50.0, max_value=1000000.0,
                               value=500.0, step=50.0)
     risk_pct = st.slider("Risk per trade (%)", min_value=0.25, max_value=2.0, value=1.0, step=0.25)
     risk_cash = capital * risk_pct / 100
     st.metric("Planned risk per trade", f"${risk_cash:.2f}")
-    pair_count = st.selectbox("Scan universe", [6, 12, 28], index=0,
+    pair_count = st.selectbox("Forex scan universe", [6, 12, 28], index=0,
                               format_func=lambda x: f"{x} major pairs" if x == 6 else ("12 liquid pairs" if x == 12 else "28 major + cross pairs"))
     selected_pairs = PAIRS[:pair_count]
-    st.caption("Each pair uses one API request per scan. Requests are spaced to reduce rate-limit errors.")
+    st.caption("Manual scans only. OANDA candles are cached for 60 seconds.")
     st.divider()
-    st.caption("OANDA market-data connection only. No orders are placed by this scanner.")
+    st.caption("Saved keys stay on this computer. The app uses the OS credential store when available; otherwise it uses a local user-profile file that is not encrypted. Do not share or sync that file.")
 
-tab_intraday, tab_swing, tab_risk, tab_duration, tab_prediction = st.tabs([
-    "⚡ Intraday scanner", "📈 Swing scanner", "🧮 Position sizing", "⏳ Trade duration calculator", "🔮 Pro prediction engine"
+
+tab_fx_intra, tab_fx_swing, tab_gold_intra, tab_gold_swing = st.tabs([
+    "⚡ Forex Intraday", "📈 Forex Swing", "🥇 Gold Intraday", "🥇 Gold Swing"
 ])
 
-def show_scan(tab, label, interval):
+
+def show_scan(tab, label: str, interval: str, pairs: list, state_id: str):
     with tab:
         st.subheader(label)
         interval_label = "15-minute candles" if interval == "15min" else "daily candles"
-        st.caption(f"Chart interval: {interval_label} · Up to 300 completed OANDA candles. Signals are watchlist ideas, not orders.")
+        asset_label = "XAU/USD" if pairs == [GOLD_INSTRUMENT] else "forex pairs"
+        st.caption(f"{asset_label} · {interval_label} · OANDA completed candles · economic news, risk sizing and trade-duration estimates are integrated below.")
         with st.expander("Technical terms explained in simple language"):
             st.markdown("""
-            - **RSI — buying/selling pressure:** A 0–100 reading showing which side has been stronger recently. It can show when a move is stretched, but it does not predict a reversal.
-            - **ATR — typical movement:** An estimate of how far price usually moves in one candle. It measures movement, not direction.
-            - **EMA — average price line:** A smoothed line that helps show price direction. The 20 line reacts faster; the 50 and 200 show broader direction.
-            - **MACD — momentum check:** Compares faster and slower averages to show whether upward or downward momentum is strengthening.
-            - **Pip:** A small standard unit of currency movement. Most pairs use 0.0001; yen pairs usually use 0.01.
-            - **Breakout:** Price moves above a recent high. A breakdown is a move below a recent low.
-            - **Stop-loss:** The planned exit level intended to limit a loss.
-            - **Target:** A planned price level where you may take profit. It is not guaranteed to be reached.
-            - **A/B/C/D grade:** A summary of how many scanner rules agree. It is not a win rate or a probability of profit.
+            - **RSI:** A 0–100 gauge of recent buying versus selling pressure.
+            - **ATR:** Typical candle movement; it measures volatility, not direction.
+            - **EMA:** Smoothed average-price lines used to assess short- and long-term trend.
+            - **MACD:** A momentum comparison between faster and slower price averages.
+            - **Stop-loss:** The planned level used to limit a trade loss.
+            - **Targets:** Planned profit-taking levels; none is guaranteed to be reached.
+            - **A/B/C/D grade:** How strongly the scanner's rules agree. It is not a win probability.
             """)
         if not token:
-            st.warning("Add your OANDA live-account API token in the sidebar to use the currency scanner. The trade-duration calculator works without an API token.")
-            st.markdown("""
-            1. Sign in to your existing [OANDA account](https://www.oanda.com/).
-            2. Open OANDA Hub → Trading Tools → OANDA API (or Manage API Access).
-            3. Generate and securely save your **live-account** API token.
-            4. Paste it into the password field and keep the environment set to **Live account**.
-
-            **Security:** Your API token is sensitive and can authorize account actions. Never share it in chat or commit it to GitHub. Prefer Streamlit Secrets.
-            """)
+            st.warning("Add your OANDA API token in the sidebar to scan the market.")
             return
         c1, c2 = st.columns([1, 3])
         with c1:
-            go = st.button(f"Scan {label}", type="primary", key=f"scan_{interval}", use_container_width=True)
+            run_scan = st.button(f"Scan {label}", type="primary", key=f"scan_{state_id}", use_container_width=True)
         with c2:
-            st.caption("Manual scans only. Refresh when you want a new snapshot; this avoids burning API credits in the background.")
-        state_key = f"results_{interval}"
-        errors_key = f"errors_{interval}"
-        if go:
+            st.caption("Manual scan only. No background polling and no automatic orders.")
+        state_key = f"results_{state_id}"
+        errors_key = f"errors_{state_id}"
+        if run_scan:
             fetch_candles.clear()
-            with st.spinner("Scanning selected currency pairs…"):
-                results, errors = scan_pairs(selected_pairs, interval, token, environment, label)
+            with st.spinner("Fetching OANDA candles and calculating setups…"):
+                results, errors = scan_pairs(pairs, interval, token, environment, label)
             st.session_state[state_key] = results
             st.session_state[errors_key] = errors
-            st.session_state[f"time_{interval}"] = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+            st.session_state[f"time_{state_id}"] = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
         results = st.session_state.get(state_key, [])
         errors = st.session_state.get(errors_key, [])
-        if results:
-            stamp = st.session_state.get(f"time_{interval}", "")
-            a_count = sum(x["Grade"] == "A" and x["Signal"] != "WAIT" for x in results)
-            buys = sum(x["Signal"] == "BUY" for x in results)
-            sells = sum(x["Signal"] == "SELL" for x in results)
-            m1, m2, m3, m4 = st.columns(4)
-            m1.metric("Pairs analysed", len(results))
-            m2.metric("BUY setups", buys)
-            m3.metric("SELL setups", sells)
-            m4.metric("Best-quality setups", a_count)
-            st.caption(f"Last scan: {stamp}")
-            actionable = [x for x in results if x["Signal"] != "WAIT"]
-            if not actionable:
-                st.warning("No confirmed entry setup passed all rules. Do not force a trade.")
-            elif a_count:
-                st.success(f"{a_count} high-quality setup(s) matched the scanner rules. Check trading costs, news and the live price before considering a trade.")
+        if not results:
+            if errors:
+                st.warning("No results were produced. Check the OANDA API key, environment and instrument availability.")
+                with st.expander(f"Provider messages ({len(errors)})"):
+                    for error in errors:
+                        st.write("• " + error)
             else:
-                st.info("Some possible setups appeared, but none met the highest quality level. Treat them as watchlist candidates.")
-            st.subheader("Top 3 trade picks · with prediction charts")
-            top_picks = actionable[:3]
-            if not top_picks:
-                st.info("No BUY or SELL setups are confirmed right now. Prediction charts will appear here when qualifying picks are found.")
-            else:
-                st.caption("Ranked by scanner rule-match score. Charts show completed OANDA candles, a statistical central projection and an ATR-scaled scenario range. These are scenarios, not guaranteed outcomes.")
-                cards = st.columns(len(top_picks))
-                for rank, (col, item) in enumerate(zip(cards, top_picks), start=1):
-                    with col:
-                        color = "good" if item["Signal"] == "BUY" else "bad"
-                        st.markdown(f"**#{rank} {item['Pair']}** · <span class='{color}'>{item['Signal']}</span>", unsafe_allow_html=True)
-                        st.markdown(f"**{item['Grade']} · {item['Score']}/100 strength**")
-                        st.caption(item["Setup"])
-                        st.write(f"Entry: `{fmt_price(item['Pair'], item['Entry'])}`")
-                        st.write(f"Stop: `{fmt_price(item['Pair'], item['Stop'])}`")
-                        st.write(f"Target 1: `{fmt_price(item['Pair'], item['Target_1'])}`")
-                        st.write(f"Target 2: `{fmt_price(item['Pair'], item['Target_2'])}`")
-                        st.write(f"Stop distance: `{item['Risk_pips']:.1f} pips`")
-                        st.write(f"Buying/selling pressure: {item['Pressure']:.1f}/100")
-                        st.write(f"Typical movement: {item['Typical_move_pips']:.1f} pips/candle")
+                st.info("Press the scan button to generate current setups.")
+            if narwhal_key:
+                with st.expander("Economic calendar for this section", expanded=False):
+                    try:
+                        today = datetime.now(timezone.utc).date()
+                        releases = fetch_narwhal_calendar(narwhal_key, ALL_CALENDAR_COUNTRIES, today.isoformat(), (today + timedelta(days=14)).isoformat())
+                        render_pair_news(GOLD_INSTRUMENT if pairs == [GOLD_INSTRUMENT] else pairs[0], narwhal_key, releases)
+                    except Exception as exc:
+                        st.warning(f"Economic calendar unavailable: {exc}")
+            return
 
-                for rank, item in enumerate(top_picks, start=1):
-                    with st.expander(f"#{rank} {item['Pair']} · {item['Signal']} · Open prediction chart", expanded=(rank == 1)):
+        stamp = st.session_state.get(f"time_{state_id}", "")
+        actionable = [x for x in results if x["Signal"] != "WAIT"]
+        buys = sum(x["Signal"] == "BUY" for x in results)
+        sells = sum(x["Signal"] == "SELL" for x in results)
+        top_quality = sum(x["Grade"] == "A" and x["Signal"] != "WAIT" for x in results)
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("Instruments analysed", len(results))
+        m2.metric("BUY setups", buys)
+        m3.metric("SELL setups", sells)
+        m4.metric("A-grade setups", top_quality)
+        st.caption(f"Last scan: {stamp}")
+        if not actionable:
+            st.warning("No confirmed entry setup passed all scanner rules. Do not force a trade.")
+        elif top_quality:
+            st.success(f"{top_quality} A-grade setup(s) matched the scanner rules. Check event risk, spread and live price before considering an entry.")
+        else:
+            st.info("Possible setups appeared, but none met the scanner's A-grade rules.")
+
+        releases = []
+        calendar_error = None
+        if narwhal_key:
+            try:
+                today = datetime.now(timezone.utc).date()
+                releases = fetch_narwhal_calendar(narwhal_key, ALL_CALENDAR_COUNTRIES,
+                                                  today.isoformat(), (today + timedelta(days=14)).isoformat())
+            except Exception as exc:
+                calendar_error = str(exc)
+
+        st.subheader("Top trade candidates")
+        top_picks = actionable[:3]
+        if not top_picks:
+            st.caption("No BUY or SELL candidates are confirmed right now. The news panel below still shows relevant scheduled events.")
+        for rank, item in enumerate(top_picks, start=1):
+            with st.container():
+                left, right = st.columns([1.2, 1])
+                with left:
+                    signal_colour = "good" if item["Signal"] == "BUY" else "bad"
+                    st.markdown(f"### #{rank} {item['Pair']} · <span class='{signal_colour}'>{item['Signal']}</span>", unsafe_allow_html=True)
+                    st.markdown(f"**{item['Grade']} grade · {item['Score']}/100 rule-match score**")
+                    st.write(item["Setup"])
+                    st.write(f"Entry: `{fmt_price(item['Pair'], item['Entry'])}`  ·  Stop: `{fmt_price(item['Pair'], item['Stop'])}`")
+                    st.write(f"TP1: `{fmt_price(item['Pair'], item['Target_1'])}`  ·  TP2: `{fmt_price(item['Pair'], item['Target_2'])}`  ·  TP3: `{fmt_price(item['Pair'], item['Target_3'])}`")
+                    unit_word = "price points" if item["Pair"] == GOLD_INSTRUMENT else "pips"
+                    st.caption(f"Stop distance: {item['Risk_pips']:.1f} {unit_word} · Typical candle movement: {item['Typical_move_pips']:.1f} {unit_word}")
+                    st.caption(f"RSI: {item['Pressure']:.1f}/100 · Expected TP1 timing: {estimated_duration_text(item, interval)}. This is a planning estimate, not a forecast.")
+                    planned_risk = capital * risk_pct / 100
+                    try:
+                        units, lots = estimate_position_size(item["Pair"], float(item["Entry"]), float(item["Stop"]), planned_risk, token, environment)
+                        st.metric("Indicative position size", f"{units:,.0f} units", f"about {lots:.3f} standard lots")
+                        st.caption(f"Designed around ${planned_risk:.2f} planned risk ({risk_pct:.2f}% of ${capital:,.2f}). Actual loss may differ due to spread, slippage and conversion changes.")
+                    except Exception as exc:
+                        st.info(f"Position sizing: {exc}")
+                    if narwhal_key and not calendar_error:
+                        news_status, _events = pair_news_status(item["Pair"], releases)
+                        if news_status == "HIGH-IMPACT EVENT WINDOW":
+                            st.warning(news_status)
+                        elif news_status == "EVENT WINDOW":
+                            st.warning(news_status)
+                        else:
+                            st.caption(f"News check: {news_status}")
+                    elif calendar_error:
+                        st.caption(f"News check unavailable: {calendar_error}")
+                    else:
+                        st.caption("News check: add a Narwhal API key in the sidebar.")
+                with right:
+                    with st.expander("Economic events affecting this trade", expanded=False):
+                        if calendar_error:
+                            st.warning(calendar_error)
+                        else:
+                            render_pair_news(item["Pair"], narwhal_key, releases)
+                    with st.expander("Prediction chart and model validation", expanded=(rank == 1)):
                         try:
                             forecast = projection_model(item["Raw"], horizon=12)
                             pfig = build_projection_chart(item["Raw"], forecast, item["Pair"], interval)
-                            st.plotly_chart(pfig, use_container_width=True, key=f"top_pick_projection_{interval}_{rank}_{item['Pair']}")
+                            st.plotly_chart(pfig, use_container_width=True, key=f"projection_{state_id}_{rank}_{item['Pair']}")
                             pm1, pm2, pm3 = st.columns(3)
-                            pm1.metric("Projected central direction", "UP" if forecast["center"][-1] > forecast["price"] else ("DOWN" if forecast["center"][-1] < forecast["price"] else "FLAT"))
+                            pm1.metric("Central scenario", "UP" if forecast["center"][-1] > forecast["price"] else ("DOWN" if forecast["center"][-1] < forecast["price"] else "FLAT"))
                             pm2.metric("Historical direction hit rate", f"{forecast['hit_rate']:.1f}%" if forecast["hit_rate"] is not None else "Insufficient sample")
                             pm3.metric("Validation forecasts", forecast["samples"])
-                            move_pips = abs(float(forecast["center"][-1]) - forecast["price"]) / pip_size(item["Pair"])
-                            st.caption(f"Central scenario move: approximately {move_pips:.1f} pips over {forecast['horizon']} candles. Historical validation is a past sample, not a future win probability.")
+                            move_units = abs(float(forecast["center"][-1]) - forecast["price"]) / pip_size(item["Pair"])
+                            st.caption(f"Central scenario move: approximately {move_units:.1f} {unit_word} over {forecast['horizon']} candles. This is a statistical scenario, not a probability of profit.")
                         except Exception as exc:
-                            st.warning(f"Prediction chart unavailable for {item['Pair']}: {exc}")
+                            st.warning(f"Prediction chart unavailable: {exc}")
 
-            rows = []
-            for x in results:
-                rows.append({k: x[k] for k in ["Pair","Signal","Grade","Score","Setup","Price","Pressure","Typical_move_pips","Risk_pips","Time"]})
-            frame = pd.DataFrame(rows).rename(columns={
-                "Grade": "Quality level", "Score": "Rule match score", "Setup": "Why it appeared",
-                "Pressure": "Buying/selling pressure (0–100)", "Typical_move_pips": "Usual movement (pips)",
-                "Risk_pips": "Stop distance (pips)", "Time": "Last candle time"
-            })
-            st.subheader("All results, ranked from strongest match")
-            st.dataframe(frame, use_container_width=True, hide_index=True,
-                         column_config={"Price": st.column_config.NumberColumn("Current price", format="%.5f"),
-                                        "Buying/selling pressure (0–100)": st.column_config.NumberColumn(format="%.1f"),
-                                        "Usual movement (pips)": st.column_config.NumberColumn(format="%.1f"),
-                                        "Stop distance (pips)": st.column_config.NumberColumn(format="%.1f")})
-            chart_pair = st.selectbox("Chart pair", [x["Pair"] for x in results], key=f"chart_{interval}")
-            chosen = next(x for x in results if x["Pair"] == chart_pair)
-            st.subheader(f"{chart_pair} · price direction")
-            chart = chosen["Chart"].rename(columns={
-                "close": "Closing price", "EMA20": "Short-term average (20)",
-                "EMA50": "Medium-term average (50)", "EMA200": "Long-term average (200)"
-            })
-            st.line_chart(chart, height=320)
-            with st.expander("What do these numbers mean?"):
-                st.markdown("""
-                - **Buying/selling pressure:** A 0–100 reading of which side has been stronger recently. It is not a prediction. Very high or low readings can mean a move is stretched.
-                - **Typical movement:** About how far the pair has usually moved in one candle, measured in pips. It helps estimate how much room a stop-loss may need.
-                - **Price averages:** Smoothed price lines that help show the general direction over short, medium and longer periods.
-                - **Setup strength:** How many of the scanner's conditions agree. It is **not** the percentage chance of winning.
-                """)
-            csv = frame.to_csv(index=False).encode("utf-8")
-            st.download_button("Download scan CSV", csv, file_name=f"forex_{interval}_scan.csv",
-                               mime="text/csv", key=f"csv_{interval}")
-        elif errors:
-            st.warning("No scan results were produced. Check the OANDA token, account type, environment, and instrument availability.")
-        if errors:
-            with st.expander(f"Provider messages ({len(errors)})"):
-                for e in errors:
-                    st.write("• " + e)
-
-show_scan(tab_intraday, "Intraday setups", "15min")
-show_scan(tab_swing, "Swing setups", "1day")
-
-with tab_risk:
-    st.subheader("How much should I trade? — position size calculator")
-    st.write("Enter how far away your stop-loss will be. The calculator estimates a trade size so that a stop-loss would cost about your chosen risk amount. This simplified version is accurate only for pairs where USD is the second currency (for example EUR/USD).")
-    pair = st.selectbox("Pair", ["EUR/USD","GBP/USD","AUD/USD","NZD/USD","USD/JPY","USD/CAD","USD/CHF"])
-    stop_pips = st.number_input("Distance from entry to stop-loss (pips)", min_value=1.0, max_value=500.0, value=20.0, step=1.0)
-    risk_amount = capital * risk_pct / 100
-    if pair.endswith("/USD"):
-        pip_value_per_standard_lot = 10.0
-        lots = risk_amount / (stop_pips * pip_value_per_standard_lot)
-        units = lots * 100000
-        st.metric("Estimated trade size", f"{lots:.3f} standard lots")
-        st.metric("Approximate units", f"{units:,.0f}")
-        st.caption(f"With {risk_pct:.2f}% risk, the planned loss at the stop is about ${risk_amount:.2f}. Real costs and currency conversion can change the result.")
-    else:
-        st.info("The value of a pip for this pair changes with the exchange rate. This basic calculator does not yet calculate that conversion. Check the pip value with your broker before placing a trade.")
+        rows = []
+        for result in results:
+            rows.append({k: result[k] for k in ["Pair", "Signal", "Grade", "Score", "Setup", "Price", "Pressure", "Typical_move_pips", "Risk_pips", "Time"]})
+        frame = pd.DataFrame(rows).rename(columns={
+            "Grade": "Quality", "Score": "Rule-match score", "Setup": "Why it appeared",
+            "Pressure": "RSI pressure (0–100)", "Typical_move_pips": "Typical movement (pips / points)",
+            "Risk_pips": "Stop distance (pips / points)", "Time": "Last candle time"
+        })
+        st.subheader("All scan results")
+        st.dataframe(frame, use_container_width=True, hide_index=True)
+        with st.expander("Economic calendar affecting the scanned instruments", expanded=False):
+            if calendar_error:
+                st.warning(calendar_error)
+            elif not narwhal_key:
+                render_pair_news(GOLD_INSTRUMENT if pairs == [GOLD_INSTRUMENT] else pairs[0], narwhal_key, releases)
+            else:
+                news_instrument = st.selectbox("Choose an instrument for its news", [x["Pair"] for x in results], key=f"news_pair_{state_id}")
+                render_pair_news(news_instrument, narwhal_key, releases)
+        csv = frame.to_csv(index=False).encode("utf-8")
+        st.download_button("Download scan CSV", csv, file_name=f"{state_id}_scan.csv", mime="text/csv", key=f"csv_{state_id}")
 
 
-# Pro prediction chart engine: separate from the existing signal rules and calculators.
-with tab_prediction:
-    st.subheader("Pro prediction chart engine")
-    st.caption("Candlestick history, a central statistical projection, expanding bullish/bearish scenarios, and rolling-origin historical validation.")
-    if not token:
-        st.warning("Add your OANDA live-account API token in the sidebar to use the prediction engine.")
-    else:
-        pc1, pc2, pc3 = st.columns(3)
-        with pc1:
-            pred_pair = st.selectbox("Prediction currency pair", PAIRS, index=0, key="prediction_pair")
-        with pc2:
-            pred_interval_label = st.selectbox("Prediction timeframe", ["15-minute", "Daily"], key="prediction_tf")
-            pred_interval = "15min" if pred_interval_label == "15-minute" else "1day"
-        with pc3:
-            pred_horizon = st.slider("Projection length (candles)", 4, 24, 12, key="prediction_horizon")
-        st.info("The projection is a scenario tool, not a guaranteed price target or a trade signal. It does not place orders.")
-        if st.button("Generate pro projection", type="primary", key="generate_projection"):
-            with st.spinner("Loading completed OANDA candles and validating the model…"):
-                try:
-                    projection_raw = fetch_candles(pred_pair, pred_interval, token, environment, outputsize=500)
-                    projection_result = projection_model(projection_raw, pred_horizon)
-                    st.session_state["latest_projection"] = {
-                        "pair": pred_pair, "interval": pred_interval,
-                        "raw": projection_raw, "result": projection_result,
-                    }
-                    st.session_state["projection_error"] = None
-                except Exception as exc:
-                    st.session_state["projection_error"] = str(exc)
-        if st.session_state.get("projection_error"):
-            st.error("Projection could not be generated: " + st.session_state["projection_error"])
-        projection_state = st.session_state.get("latest_projection")
-        if projection_state:
-            f = projection_state["result"]
-            st.caption(f"Latest projection: {projection_state['pair']} · {'15-minute' if projection_state['interval']=='15min' else 'Daily'} candles · based on {len(projection_state['raw'])} completed candles")
-            if projection_state["pair"] != pred_pair or projection_state["interval"] != pred_interval:
-                st.warning("The displayed projection belongs to the last generated pair/timeframe. Press Generate pro projection to refresh it for the current selection.")
-            m1, m2, m3, m4 = st.columns(4)
-            m1.metric("Last completed close", fmt_price(projection_state["pair"], f["price"]))
-            m2.metric("ATR per candle", f"{f['atr']/pip_size(projection_state['pair']):.1f} pips")
-            m3.metric("Projection horizon", f"{f['horizon']} candles")
-            m4.metric("Historical directional hit rate", f"{f['hit_rate']:.1f}%" if f["hit_rate"] is not None else "Not enough samples", help="Walk-forward historical direction checks; not a probability of profit.")
-            fig = build_projection_chart(projection_state["raw"], f, projection_state["pair"], projection_state["interval"])
-            st.plotly_chart(fig, use_container_width=True)
-            direction = "upward" if f["center"][-1] > f["price"] else "downward" if f["center"][-1] < f["price"] else "flat"
-            st.write(f"**Central scenario:** {direction} drift of approximately {abs(f['center'][-1]-f['price'])/pip_size(projection_state['pair']):.1f} pips by the final projected candle.")
-            st.write(f"**Validation sample:** {f['samples']} past rolling-origin forecasts, each checked over {f['eval_horizon']} candles.")
-            st.caption("The shaded band is an ATR-scaled scenario range, not a confidence interval. Historical hit rate measures directional calls in this sample only; it does not predict future win rate or account for spread, slippage, news, or execution.")
-
-
-# Trade-duration calculator: estimates a rough holding-time range from the target distance
-# and the recent/entered average movement per candle. It is a planning aid, not a forecast.
-with tab_duration:
-    st.subheader("How long might I stay in this trade?")
-    st.caption(
-        "Estimate a rough time range for price to travel from your entry to your take-profit target. "
-        "The estimate uses the target distance and the pair's usual movement per candle."
-    )
-
-    scan_choices = []
-    for interval_key, interval_name in [("15min", "Intraday · 15-minute candles"), ("1day", "Swing · daily candles")]:
-        for scanned in st.session_state.get(f"results_{interval_key}", []):
-            if scanned.get("Signal") in ("BUY", "SELL") and np.isfinite(scanned.get("Entry", np.nan)):
-                scan_choices.append({
-                    "label": f"{scanned['Pair']} · {scanned['Signal']} · {interval_name} · {scanned['Grade']} grade",
-                    "record": scanned,
-                    "interval_key": interval_key,
-                    "interval_name": interval_name,
-                })
-
-    use_scan = False
-    selected_scan = None
-    if scan_choices:
-        source = st.radio(
-            "Where should the numbers come from?",
-            ["Use a setup from my latest scan", "Enter my own trade details"],
-            horizontal=True,
-            key="duration_source",
-        )
-        use_scan = source == "Use a setup from my latest scan"
-    else:
-        st.info("Run an intraday or swing scan first to use its suggested entry, target and typical movement automatically. You can also enter the numbers manually below.")
-
-    if use_scan:
-        selected_label = st.selectbox(
-            "Choose a scanned setup",
-            [x["label"] for x in scan_choices],
-            key="duration_scan_choice",
-        )
-        selected_scan = next(x for x in scan_choices if x["label"] == selected_label)
-        scanned = selected_scan["record"]
-        pair = scanned["Pair"]
-        interval_key = selected_scan["interval_key"]
-        timeframe_minutes = 15 if interval_key == "15min" else 1440
-        timeframe_label = "15 minutes" if interval_key == "15min" else "1 trading day"
-        atr_pips = float(scanned["Typical_move_pips"])
-        target_choice = st.radio(
-            "Which profit target should I estimate?",
-            ["Target 1 (closer target)", "Target 2 (further target)"],
-            horizontal=True,
-            key="duration_target_choice",
-        )
-        target_price = float(scanned["Target_1"] if target_choice.startswith("Target 1") else scanned["Target_2"])
-        target_distance_pips = abs(target_price - float(scanned["Entry"])) / pip_size(pair)
-        c1, c2, c3 = st.columns(3)
-        c1.metric("Pair and direction", f"{pair} · {scanned['Signal']}")
-        c2.metric("Entry price", fmt_price(pair, float(scanned["Entry"])))
-        c3.metric("Target price", fmt_price(pair, target_price))
-        st.caption(
-            f"Using {timeframe_label} candles. The scanner's recent usual movement is "
-            f"{atr_pips:.1f} pips per candle. Target distance: {target_distance_pips:.1f} pips."
-        )
-    else:
-        c1, c2 = st.columns(2)
-        with c1:
-            pair = st.selectbox("Currency pair", PAIRS, index=0, key="duration_pair")
-            timeframe_options = {
-                "5 minutes": 5,
-                "15 minutes": 15,
-                "30 minutes": 30,
-                "1 hour": 60,
-                "4 hours": 240,
-                "1 trading day": 1440,
-            }
-            timeframe_label = st.selectbox(
-                "Chart candle size",
-                list(timeframe_options.keys()),
-                index=1,
-                key="duration_timeframe",
-            )
-            timeframe_minutes = timeframe_options[timeframe_label]
-        with c2:
-            target_distance_pips = st.number_input(
-                "Distance from entry to profit target (pips)",
-                min_value=0.1,
-                max_value=10000.0,
-                value=30.0,
-                step=1.0,
-                key="duration_target_pips",
-                help="For example, if your entry is 1.0800 and your target is 1.0830 on EUR/USD, the distance is 30 pips.",
-            )
-            atr_pips = st.number_input(
-                "Usual price movement per candle (pips)",
-                min_value=0.1,
-                max_value=5000.0,
-                value=8.0,
-                step=0.5,
-                key="duration_typical_move",
-                help="Use the scanner's 'usual movement per candle' value where available. It is the average size of movement, not a promise of movement in your trade's direction.",
-            )
-
-    st.markdown("#### How the estimate is calculated")
-    st.write(
-        "A market can move back and forth, so it will not travel toward your target on every candle. "
-        "The calculator shows three planning scenarios: slower progress (25% of usual movement), "
-        "middle progress (50%), and faster progress (75%). These are assumptions, not probabilities."
-    )
-
-    if atr_pips <= 0 or target_distance_pips <= 0 or timeframe_minutes <= 0:
-        st.error("Enter a target distance and usual candle movement greater than zero.")
-    else:
-        slow_bars = target_distance_pips / (atr_pips * 0.25)
-        middle_bars = target_distance_pips / (atr_pips * 0.50)
-        fast_bars = target_distance_pips / (atr_pips * 0.75)
-
-        def describe_holding_time(bars: float, candle_minutes: int) -> str:
-            if candle_minutes == 1440:
-                return f"{bars:.1f} trading days ({bars:.1f} daily candles)"
-            total_minutes = bars * candle_minutes
-            total_hours = total_minutes / 60
-            if total_hours < 1:
-                return f"about {total_minutes:.0f} minutes ({bars:.1f} candles)"
-            if total_hours < 24:
-                return f"about {total_hours:.1f} trading hours ({bars:.1f} candles)"
-            return f"about {total_hours / 24:.1f} 24-hour periods ({bars:.1f} candles)"
-
-        m1, m2, m3 = st.columns(3)
-        m1.metric("Faster-market scenario", describe_holding_time(fast_bars, timeframe_minutes))
-        m2.metric("Middle planning estimate", describe_holding_time(middle_bars, timeframe_minutes))
-        m3.metric("Slower-market scenario", describe_holding_time(slow_bars, timeframe_minutes))
-
-        st.success(
-            f"A practical planning range is roughly {describe_holding_time(fast_bars, timeframe_minutes)} "
-            f"to {describe_holding_time(slow_bars, timeframe_minutes)}. "
-            f"The middle scenario is {describe_holding_time(middle_bars, timeframe_minutes)}."
-        )
-
-        st.markdown("#### Set a time-based review point")
-        default_review_bars = 16 if timeframe_minutes <= 15 else (8 if timeframe_minutes <= 60 else (6 if timeframe_minutes <= 240 else 5))
-        review_bars = st.number_input(
-            f"After how many {timeframe_label} candles should I review the trade if neither target nor stop has been reached?",
-            min_value=1,
-            max_value=500,
-            value=default_review_bars,
-            step=1,
-            key="duration_review_bars",
-        )
-        st.info(
-            "Review reminder: " + describe_holding_time(float(review_bars), timeframe_minutes) +
-            ". At that point, check whether the original reason for entering still holds. This is a review point, "
-            "not an instruction to close automatically."
-        )
-
-        with st.expander("What do these numbers mean?"):
-            st.markdown("""
-            - **Target distance:** How far price must move from your planned entry to reach your profit target.
-            - **Usual movement per candle:** How much the pair has typically moved during one candle. The scanner uses ATR for this figure.
-            - **Candle:** One bar on your chart. A 15-minute candle represents 15 minutes; a daily candle represents one trading day.
-            - **Middle estimate:** A planning example that assumes price makes progress toward the target equal to half its usual candle movement on average.
-            - **Review point:** A time to check whether the trade still makes sense. It is not a guaranteed exit time.
-            """)
-
-    st.warning(
-        "Important: this calculator cannot know how long a trade will actually take. Price may reach the stop-loss first, "
-        "move sideways, or never reach the target. Use your stop-loss and trading plan—not this time estimate—to control risk. "
-        "Weekend closures, news, spreads and changing volatility can make the actual holding time longer or shorter."
-    )
+show_scan(tab_fx_intra, "Forex intraday setups", "15min", selected_pairs, "fx_intraday")
+show_scan(tab_fx_swing, "Forex swing setups", "1day", selected_pairs, "fx_swing")
+show_scan(tab_gold_intra, "Gold intraday setups · XAU/USD", "15min", [GOLD_INSTRUMENT], "gold_intraday")
+show_scan(tab_gold_swing, "Gold swing setups · XAU/USD", "1day", [GOLD_INSTRUMENT], "gold_swing")
 
 st.divider()
 st.markdown("""
 <div class="note">
 <b>Important:</b> The A/B/C/D grade is a setup-strength score, not a win probability. Forex is leveraged and can lose more quickly than expected.
-The scanner does not yet account for your broker's exact spread, swaps, commissions, execution slippage, or all scheduled economic releases.
-Market prices and spreads are specific to OANDA and may differ from other brokers. Check the selected account environment and confirm prices before trading.
+Economic events are provided by the Narwhal economic-release calendar (not a breaking-headline feed); coverage, scheduled times and consensus values may be incomplete or indicative.
+The position-size estimate uses OANDA quote-currency conversion for forex pairs. Gold sizing is deliberately not guessed because contract/unit specifications must be confirmed for your OANDA account.
+Market prices and spreads are specific to OANDA and may differ from other brokers. Check spreads, swaps, commissions, execution slippage and live prices before trading.
 The scanner reads OANDA market data only; it does not place, modify or close orders.
 </div>
 """, unsafe_allow_html=True)

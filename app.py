@@ -3,8 +3,8 @@ from __future__ import annotations
 from datetime import datetime, timezone, timedelta, time as clock_time
 from zoneinfo import ZoneInfo
 import time
-import json
 import os
+import sqlite3
 from pathlib import Path
 
 import numpy as np
@@ -49,119 +49,17 @@ border:1px solid #355374;color:#dce9f8;margin-bottom:.8rem;}
 st.markdown("""
 <div class="hero">
   <h1>💱 FOREX SCANNER PRO</h1>
-  <p>Intraday + swing setups · Live-feed API connection · Technical ranking · $500 USD risk controls</p>
+  <p>Intraday + swing setups · OANDA live-feed · Dedicated Gold specialist · risk-based sizing</p>
 </div>
 """, unsafe_allow_html=True)
 
-# API credentials are saved outside the project folder so they are not accidentally
-# committed with app.py. When the optional `keyring` package is installed, credentials
-# use the operating-system credential store; otherwise a user-profile JSON file is used.
-CREDENTIAL_DIR = Path.home() / ".forex_scanner_pro"
-CREDENTIAL_FILE = CREDENTIAL_DIR / "credentials.json"
-KEYRING_SERVICE = "ForexScannerPro"
-
-
-def _read_local_credentials() -> dict:
-    try:
-        if CREDENTIAL_FILE.exists():
-            data = json.loads(CREDENTIAL_FILE.read_text(encoding="utf-8"))
-            return data if isinstance(data, dict) else {}
-    except Exception:
-        return {}
-    return {}
-
-
-def get_saved_credential(name: str) -> str:
-    try:
-        import keyring  # Optional dependency; uses Windows Credential Manager / OS keychain.
-        value = keyring.get_password(KEYRING_SERVICE, name)
-        if value:
-            return value.strip()
-    except Exception:
-        pass
-    return str(_read_local_credentials().get(name, "")).strip()
-
-
-def save_credential(name: str, value: str) -> str:
-    value = str(value).strip()
-    if not value:
-        raise ValueError("Enter an API key before saving.")
-    try:
-        import keyring
-        keyring.set_password(KEYRING_SERVICE, name, value)
-        if keyring.get_password(KEYRING_SERVICE, name) == value:
-            return "operating-system credential store"
-    except Exception:
-        pass
-    CREDENTIAL_DIR.mkdir(parents=True, exist_ok=True)
-    data = _read_local_credentials()
-    data[name] = value
-    temporary = CREDENTIAL_FILE.with_suffix(".tmp")
-    temporary.write_text(json.dumps(data, indent=2), encoding="utf-8")
-    try:
-        os.chmod(temporary, 0o600)
-    except OSError:
-        pass
-    temporary.replace(CREDENTIAL_FILE)
-    try:
-        os.chmod(CREDENTIAL_FILE, 0o600)
-    except OSError:
-        pass
-    return "local user-profile file (not encrypted; keep your computer account protected)"
-
-
-def delete_credential(name: str) -> None:
-    try:
-        import keyring
-        keyring.delete_password(KEYRING_SERVICE, name)
-    except Exception:
-        pass
-    data = _read_local_credentials()
-    if name in data:
-        data.pop(name, None)
-        if data:
-            CREDENTIAL_DIR.mkdir(parents=True, exist_ok=True)
-            CREDENTIAL_FILE.write_text(json.dumps(data, indent=2), encoding="utf-8")
-            try:
-                os.chmod(CREDENTIAL_FILE, 0o600)
-            except OSError:
-                pass
-        else:
-            try:
-                CREDENTIAL_FILE.unlink(missing_ok=True)
-            except OSError:
-                pass
-
-
-def forget_oanda_key():
-    delete_credential("oanda_token")
-    st.session_state["oanda_token"] = ""
-
-
-def forget_narwhal_key():
-    delete_credential("narwhal_api_key")
-    st.session_state["narwhal_api_key"] = ""
-
-
-def _streamlit_secret(name: str) -> str:
-    try:
-        return str(st.secrets.get(name, "")).strip()
-    except Exception:
-        return ""
-
-
 def oanda_token_value():
     typed = st.session_state.get("oanda_token", "").strip()
-    return (typed or os.getenv("OANDA_ACCESS_TOKEN", "").strip()
-            or _streamlit_secret("OANDA_ACCESS_TOKEN")
-            or get_saved_credential("oanda_token"))
-
-
-def narwhal_token_value():
-    typed = st.session_state.get("narwhal_api_key", "").strip()
-    return (typed or os.getenv("NARWHAL_API_KEY", "").strip()
-            or _streamlit_secret("NARWHAL_API_KEY")
-            or get_saved_credential("narwhal_api_key"))
+    try:
+        saved = st.secrets.get("OANDA_ACCESS_TOKEN", "")
+    except Exception:
+        saved = ""
+    return typed or saved
 
 
 def oanda_environment_value():
@@ -196,22 +94,87 @@ def get_oanda_account_id(token: str, environment: str) -> str:
     return str(accounts[0]["id"])
 
 
-def pip_size(pair: str) -> float:
+def pip_size(pair: str, instrument_spec: dict | None = None) -> float:
+    """Return the broker-defined pip size when OANDA instrument metadata is available.
+
+    XAU/USD is deliberately not treated as a four-decimal FX pair. Its pip
+    location is account/instrument-specific and is loaded from OANDA below.
+    The 0.01 fallback is only for offline display; live Gold calculations use
+    the instrument metadata returned by OANDA.
+    """
+    if instrument_spec and instrument_spec.get("pipLocation") is not None:
+        return 10.0 ** int(instrument_spec["pipLocation"])
     if pair == "XAU/USD":
-        return 0.01  # $0.01 price increment for display; broker contract sizing is separate.
+        return 0.01
     return 0.01 if pair.endswith("JPY") else 0.0001
 
-def fmt_price(pair: str, value: float) -> str:
+def fmt_price(pair: str, value: float, instrument_spec: dict | None = None) -> str:
+    if instrument_spec and instrument_spec.get("displayPrecision") is not None:
+        return f"{value:.{int(instrument_spec['displayPrecision'])}f}"
     if pair == "XAU/USD":
-        return f"{value:.2f}"
+        return f"{value:.3f}"
     return f"{value:.3f}" if pair.endswith("JPY") else f"{value:.5f}"
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def get_oanda_instrument_spec(pair: str, token: str, environment: str) -> dict:
+    """Read account-specific pip/precision/trade-unit metadata from OANDA."""
+    account_id = get_oanda_account_id(token, environment)
+    instrument = pair.replace("/", "_")
+    response = requests.get(
+        f"{oanda_base_url(environment)}/v3/accounts/{account_id}/instruments",
+        headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+        params={"instruments": instrument},
+        timeout=20,
+    )
+    if not response.ok:
+        try:
+            detail = response.json().get("errorMessage", response.text)
+        except Exception:
+            detail = response.text
+        raise RuntimeError(f"OANDA instrument metadata failed ({response.status_code}): {detail}")
+    instruments = response.json().get("instruments", [])
+    if not instruments:
+        raise RuntimeError(f"{instrument} is not tradable on this OANDA account.")
+    return instruments[0]
+
+@st.cache_data(ttl=10, show_spinner=False)
+def fetch_current_quote(pair: str, token: str, environment: str) -> dict:
+    """Fetch the current OANDA bid/ask quote for a tradeable instrument."""
+    account_id = get_oanda_account_id(token, environment)
+    instrument = pair.replace("/", "_")
+    response = requests.get(
+        f"{oanda_base_url(environment)}/v3/accounts/{account_id}/pricing",
+        headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+        params={"instruments": instrument},
+        timeout=20,
+    )
+    if not response.ok:
+        try:
+            detail = response.json().get("errorMessage", response.text)
+        except Exception:
+            detail = response.text
+        raise RuntimeError(f"OANDA live quote failed ({response.status_code}): {detail}")
+    prices = response.json().get("prices", [])
+    if not prices:
+        raise RuntimeError(f"OANDA returned no live quote for {instrument}.")
+    item = prices[0]
+    bids = item.get("bids") or []
+    asks = item.get("asks") or []
+    bid_raw = bids[0].get("price") if bids else item.get("closeoutBid")
+    ask_raw = asks[0].get("price") if asks else item.get("closeoutAsk")
+    if bid_raw is None or ask_raw is None:
+        raise RuntimeError(f"OANDA returned an incomplete bid/ask quote for {instrument}.")
+    bid, ask = float(bid_raw), float(ask_raw)
+    if not np.isfinite(bid) or not np.isfinite(ask) or ask < bid:
+        raise RuntimeError(f"OANDA returned an invalid bid/ask quote for {instrument}.")
+    return {"bid": bid, "ask": ask, "mid": (bid + ask) / 2, "time": item.get("time"), "status": item.get("status", "") }
 
 @st.cache_data(ttl=60, show_spinner=False)
 def fetch_candles(pair: str, interval: str, token: str, environment: str, outputsize: int = 300):
     """Fetch completed OANDA candles; indicator calculations remain provider-independent."""
     account_id = get_oanda_account_id(token, environment)
     instrument = pair.replace("/", "_")
-    granularity = {"15min": "M15", "1day": "D"}.get(interval)
+    granularity = {"15min": "M15", "1hour": "H1", "4hour": "H4", "1day": "D"}.get(interval)
     if granularity is None:
         raise ValueError(f"Unsupported OANDA candle interval: {interval}")
     url = f"{oanda_base_url(environment)}/v3/accounts/{account_id}/instruments/{instrument}/candles"
@@ -250,6 +213,89 @@ def fetch_candles(pair: str, interval: str, token: str, environment: str, output
     df = df.dropna(subset=["datetime", "open", "high", "low", "close"])
     return df.sort_values("datetime").set_index("datetime")
 
+
+
+# ----------------------------- Saved trade journal -----------------------------
+# Set TRADES_DB_PATH to a persistent mounted volume on hosted deployments.
+DB_PATH = Path(os.environ.get("TRADES_DB_PATH", str(Path(__file__).with_name("forex_trades.db"))))
+
+def _db_connect():
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(DB_PATH), timeout=15)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+def init_trade_db():
+    with _db_connect() as conn:
+        conn.execute("""CREATE TABLE IF NOT EXISTS trades (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            pair TEXT NOT NULL, direction TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'WATCHING',
+            planned_entry REAL NOT NULL, actual_entry REAL, stop REAL, target REAL,
+            units REAL NOT NULL DEFAULT 0, pip_size REAL NOT NULL, entry_zone_pips REAL NOT NULL DEFAULT 10,
+            source TEXT NOT NULL DEFAULT 'Manual', notes TEXT DEFAULT '',
+            created_at TEXT NOT NULL, opened_at TEXT, closed_at TEXT, exit_price REAL
+        )""")
+        conn.commit()
+
+def save_trade(pair, direction, entry, stop, target, pip, zone_pips, source, notes=''):
+    init_trade_db()
+    with _db_connect() as conn:
+        cur = conn.execute("""INSERT INTO trades
+            (pair,direction,status,planned_entry,stop,target,units,pip_size,entry_zone_pips,source,notes,created_at)
+            VALUES (?,?, 'WATCHING', ?,?,?,0,?,?,?,?,?)""",
+            (pair, direction, float(entry), float(stop) if stop is not None and np.isfinite(stop) else None,
+             float(target) if target is not None and np.isfinite(target) else None, float(pip),
+             max(float(zone_pips), 0.1), str(source), str(notes), datetime.now(timezone.utc).isoformat()))
+        conn.commit()
+        return int(cur.lastrowid)
+
+def get_trades():
+    init_trade_db()
+    with _db_connect() as conn:
+        return [dict(r) for r in conn.execute("SELECT * FROM trades ORDER BY id DESC").fetchall()]
+
+def update_trade(trade_id, **fields):
+    allowed = {"status", "actual_entry", "units", "opened_at", "closed_at", "exit_price", "notes", "stop", "target"}
+    clean = {k:v for k,v in fields.items() if k in allowed}
+    if not clean:
+        return
+    sql = ", ".join(f"{k}=?" for k in clean)
+    with _db_connect() as conn:
+        conn.execute(f"UPDATE trades SET {sql} WHERE id=?", [*clean.values(), int(trade_id)])
+        conn.commit()
+
+def delete_trade(trade_id):
+    with _db_connect() as conn:
+        conn.execute("DELETE FROM trades WHERE id=?", (int(trade_id),))
+        conn.commit()
+
+def get_entry_proximity(direction, live_price, planned_entry, pip, zone_pips):
+    """Distance-to-entry meter; percentage is proximity, never win probability."""
+    distance = abs(float(live_price) - float(planned_entry)) / max(float(pip), 1e-12)
+    zone = max(float(zone_pips), 0.1)
+    pct = float(np.clip(100.0 * (1.0 - distance / zone), 0, 100))
+    crossed = (direction == "BUY" and live_price > planned_entry) or (direction == "SELL" and live_price < planned_entry)
+    if distance <= 0.2:
+        label = "At planned entry"
+    elif crossed:
+        label = "Entry level passed — review; do not chase"
+    elif pct >= 75:
+        label = "Almost at entry"
+    elif pct >= 35:
+        label = "Approaching entry"
+    else:
+        label = "Waiting for price"
+    return label, pct, distance
+
+def quote_for_trade(pair, direction, quote):
+    # The executable close side is used for open-trade mark-to-market estimates.
+    return float(quote["bid"] if direction == "BUY" else quote["ask"])
+
+def save_scanner_pick(item, source):
+    pair = item["Pair"]
+    pip = pip_size(pair)
+    zone = max(2.0, float(item.get("Typical_move_pips", 10.0)) * 0.5)
+    return save_trade(pair, item["Signal"], item["Entry"], item["Stop"], item["Target_1"], pip, zone, source, item.get("Setup", ""))
 
 def indicators(raw: pd.DataFrame) -> pd.DataFrame:
     d = raw.copy()
@@ -341,24 +387,151 @@ def analyze(pair: str, raw: pd.DataFrame, timeframe: str):
     stop_dist = 1.5 * atr
     if direction == "BUY":
         entry, stop = price, price - stop_dist
-        target1, target2, target3 = price + 2*stop_dist, price + 3*stop_dist, price + 4*stop_dist
+        target1, target2 = price + 2*stop_dist, price + 3*stop_dist
     elif direction == "SELL":
         entry, stop = price, price + stop_dist
-        target1, target2, target3 = price - 2*stop_dist, price - 3*stop_dist, price - 4*stop_dist
+        target1, target2 = price - 2*stop_dist, price - 3*stop_dist
     else:
-        entry = stop = target1 = target2 = target3 = np.nan
+        entry = stop = target1 = target2 = np.nan
 
     ps = pip_size(pair)
     return {
         "Pair": pair, "Signal": direction, "Grade": grade, "Score": int(score),
         "Setup": setup, "Price": price, "Pressure": rsi, "Typical_move_pips": atr/ps,
-        "Entry": entry, "Stop": stop, "Target_1": target1, "Target_2": target2, "Target_3": target3,
+        "Entry": entry, "Stop": stop, "Target_1": target1, "Target_2": target2,
         "Risk_pips": stop_dist/ps, "Time": d.index[-1],
         "Chart": d[["close", "EMA20", "EMA50", "EMA200"]].tail(120),
         "Raw": raw.tail(300).copy(),
     }
 
-@st.cache_data(ttl=120, show_spinner=False)
+def _trend_direction(data: pd.DataFrame) -> str:
+    """Conservative EMA-stack and slope filter for a higher timeframe."""
+    d = indicators(data)
+    if len(d) < 8:
+        return "NEUTRAL"
+    r = d.iloc[-1]
+    slope = float(r.EMA50 - d.EMA50.iloc[-6])
+    if r.close > r.EMA50 > r.EMA200 and r.EMA20 > r.EMA50 and slope > 0:
+        return "BUY"
+    if r.close < r.EMA50 < r.EMA200 and r.EMA20 < r.EMA50 and slope < 0:
+        return "SELL"
+    return "NEUTRAL"
+
+def analyze_gold(m15_raw: pd.DataFrame, h1_raw: pd.DataFrame, h4_raw: pd.DataFrame, gold_pip: float, price_increment: float = 0.001) -> dict:
+    """Gold-only multi-timeframe pullback model. Scores are rule confluence, not win odds."""
+    for label, frame in [("M15", m15_raw), ("H1", h1_raw), ("H4", h4_raw)]:
+        if frame is None or len(frame) < 220:
+            raise ValueError(f"Gold {label} data needs at least 220 completed candles; received {0 if frame is None else len(frame)}.")
+    m15 = indicators(m15_raw)
+    if len(m15) < 25:
+        raise ValueError("Not enough clean 15-minute Gold history after indicator calculation.")
+
+    h1_trend = _trend_direction(h1_raw)
+    h4_trend = _trend_direction(h4_raw)
+    row = m15.iloc[-1]
+    prev = m15.iloc[-2]
+    price = float(row.close)
+    atr = float(row.ATR)
+    if not np.isfinite(atr) or atr <= 0:
+        raise ValueError("Gold ATR could not be calculated.")
+
+    direction = h4_trend if h4_trend == h1_trend and h4_trend in ("BUY", "SELL") else "WAIT"
+    side_ok = direction in ("BUY", "SELL")
+    rsi = float(row.RSI)
+    macd_up = float(row.MACD - row.MACD_SIGNAL) > float(prev.MACD - prev.MACD_SIGNAL) and row.MACD > row.MACD_SIGNAL
+    macd_down = float(row.MACD - row.MACD_SIGNAL) < float(prev.MACD - prev.MACD_SIGNAL) and row.MACD < row.MACD_SIGNAL
+    ema_distance_atr = (price - float(row.EMA20)) / atr
+    pullback_buy = -0.15 <= ema_distance_atr <= 0.55
+    pullback_sell = -0.55 <= ema_distance_atr <= 0.15
+
+    candle_range = float(row.high - row.low)
+    body = abs(float(row.close - row.open))
+    lower_wick = min(float(row.open), float(row.close)) - float(row.low)
+    upper_wick = float(row.high) - max(float(row.open), float(row.close))
+    bullish_rejection = row.close > row.open and lower_wick >= max(body * 0.5, atr * 0.05)
+    bearish_rejection = row.close < row.open and upper_wick >= max(body * 0.5, atr * 0.05)
+
+    # Exclude unusually dead conditions and single-candle shock moves.
+    atr_history = m15.ATR.tail(100)
+    atr_floor = float(atr_history.quantile(0.10))
+    atr_ceiling = float(atr_history.quantile(0.95))
+    volatility_ok = atr_floor <= atr <= atr_ceiling and candle_range <= 2.5 * atr
+
+    score = 0
+    notes = []
+    if h4_trend == h1_trend and h4_trend != "NEUTRAL":
+        score += 35; notes.append("H4 and H1 trend agree")
+    else:
+        notes.append("H4 and H1 trend do not agree")
+    if direction == "BUY":
+        if 48 <= rsi <= 66: score += 15; notes.append("M15 RSI supports buying pressure")
+        if macd_up: score += 15; notes.append("M15 MACD momentum is improving upward")
+        if pullback_buy: score += 15; notes.append("Price is near the M15 EMA20 pullback area")
+        if bullish_rejection: score += 15; notes.append("M15 candle shows bullish rejection")
+    elif direction == "SELL":
+        if 34 <= rsi <= 52: score += 15; notes.append("M15 RSI supports selling pressure")
+        if macd_down: score += 15; notes.append("M15 MACD momentum is improving downward")
+        if pullback_sell: score += 15; notes.append("Price is near the M15 EMA20 pullback area")
+        if bearish_rejection: score += 15; notes.append("M15 candle shows bearish rejection")
+    if volatility_ok: score += 5; notes.append("Recent Gold volatility is within the model's normal range")
+    else: notes.append("Volatility filter blocked this setup")
+
+    # Entry is a stop-entry trigger beyond the completed signal candle, not the last close.
+    tick = max(float(price_increment), 1e-8)  # derived from OANDA displayPrecision
+    if direction == "BUY":
+        entry = float(row.high) + tick
+        structure = float(m15.low.tail(10).min())
+        stop = structure - 0.15 * atr
+        valid_risk = stop < entry
+        reason_checks = (48 <= rsi <= 66) and macd_up and pullback_buy and bullish_rejection
+    elif direction == "SELL":
+        entry = float(row.low) - tick
+        structure = float(m15.high.tail(10).max())
+        stop = structure + 0.15 * atr
+        valid_risk = stop > entry
+        reason_checks = (34 <= rsi <= 52) and macd_down and pullback_sell and bearish_rejection
+    else:
+        entry = stop = np.nan
+        valid_risk = False
+        reason_checks = False
+
+    signal = direction if side_ok and reason_checks and volatility_ok and valid_risk and score >= 85 else "WAIT"
+    if signal == "BUY":
+        risk_dist = entry - stop
+        target1, target2 = entry + 2 * risk_dist, entry + 3 * risk_dist
+    elif signal == "SELL":
+        risk_dist = stop - entry
+        target1, target2 = entry - 2 * risk_dist, entry - 3 * risk_dist
+    else:
+        risk_dist = np.nan
+        target1 = target2 = np.nan
+
+    prior_high = float(m15.high.shift(1).tail(20).max())
+    prior_low = float(m15.low.shift(1).tail(20).min())
+    return {
+        "Signal": signal, "Score": int(score), "H1 trend": h1_trend, "H4 trend": h4_trend,
+        "Price": price, "RSI": rsi, "ATR": atr, "ATR_pips": atr / gold_pip,
+        "Entry": entry, "Stop": stop, "Target_1": target1, "Target_2": target2,
+        "Risk_pips": risk_dist / gold_pip if np.isfinite(risk_dist) else np.nan,
+        "Resistance": prior_high, "Support": prior_low,
+        "Candle_time": m15.index[-1], "Notes": notes, "Chart": m15_raw.tail(120).copy(),
+        "EMA20": float(row.EMA20), "Volatility_ok": bool(volatility_ok),
+    }
+
+def gold_entry_proximity(signal: str, live_price: float, trigger: float, atr: float, gold_pip: float) -> tuple[str, float, float]:
+    """Distance-based proximity meter; percentage is not probability of profit."""
+    if signal not in ("BUY", "SELL") or not np.isfinite(trigger) or atr <= 0:
+        return "No active entry", 0.0, np.nan
+    if signal == "BUY":
+        distance = trigger - live_price
+        if distance <= 0: return "Trigger passed — recheck; do not chase", 100.0, distance / gold_pip
+    else:
+        distance = live_price - trigger
+        if distance <= 0: return "Trigger passed — recheck; do not chase", 100.0, distance / gold_pip
+    proximity = max(0.0, min(99.0, (1.0 - distance / (2.0 * atr)) * 100.0))
+    label = "Almost at entry" if proximity >= 75 else "Approaching entry" if proximity >= 35 else "Waiting for price"
+    return label, proximity, distance / gold_pip
+
 def projection_model(raw: pd.DataFrame, horizon: int = 12):
     """Create an ATR-scaled scenario projection and a rolling-origin directional backtest.
 
@@ -424,8 +597,283 @@ def projection_model(raw: pd.DataFrame, horizon: int = 12):
     }
 
 
-def build_projection_chart(raw: pd.DataFrame, forecast: dict, pair: str, interval: str, trade_plan: dict | None = None):
-    """Show price history, forecast scenarios and the selected trade's actual plan levels."""
+
+def _trend_series_completed(frame: pd.DataFrame, duration: pd.Timedelta) -> pd.DataFrame:
+    """Higher-timeframe trend states timestamped only after each candle closes."""
+    d = indicators(frame)
+    if len(d) < 10:
+        return pd.DataFrame(columns=["available_at", "trend"])
+    slope = d.EMA50 - d.EMA50.shift(5)
+    buy = (d.close > d.EMA50) & (d.EMA50 > d.EMA200) & (d.EMA20 > d.EMA50) & (slope > 0)
+    sell = (d.close < d.EMA50) & (d.EMA50 < d.EMA200) & (d.EMA20 < d.EMA50) & (slope < 0)
+    state = np.where(buy, "BUY", np.where(sell, "SELL", "NEUTRAL"))
+    return pd.DataFrame({"available_at": d.index + duration, "trend": state}).sort_values("available_at")
+
+
+def _cost_adjusted_trade(direction: str, entry: float, exit_price: float, risk_distance: float,
+                         pip: float, spread_pips: float, slippage_per_side_pips: float,
+                         commission_round_turn_pips: float) -> dict:
+    sign = 1.0 if direction == "BUY" else -1.0
+    gross_move = sign * (exit_price - entry)
+    gross_pips = gross_move / pip
+    total_cost_pips = max(0.0, spread_pips) + 2.0 * max(0.0, slippage_per_side_pips) + max(0.0, commission_round_turn_pips)
+    net_pips = gross_pips - total_cost_pips
+    risk_pips = max(risk_distance / pip, 1e-12)
+    return {
+        "gross_pips": gross_pips,
+        "cost_pips": total_cost_pips,
+        "net_pips": net_pips,
+        "net_R": net_pips / risk_pips,
+    }
+
+
+def _summarize_backtest(trades: list[dict], risk_cash: float) -> dict:
+    if not trades:
+        return {"trades": 0, "win_rate": None, "profit_factor": None, "expectancy_R": None,
+                "total_R": 0.0, "max_drawdown_R": 0.0, "estimated_pnl": 0.0,
+                "avg_win_R": None, "avg_loss_R": None}
+    net = np.array([float(t["net_R"]) for t in trades], dtype=float)
+    wins = net[net > 0]
+    losses = net[net < 0]
+    gross_win = float(wins.sum())
+    gross_loss = abs(float(losses.sum()))
+    equity = np.cumsum(net)
+    peaks = np.maximum.accumulate(np.r_[0.0, equity])[1:]
+    drawdowns = peaks - equity
+    return {
+        "trades": int(len(net)),
+        "win_rate": float((net > 0).mean() * 100.0),
+        "profit_factor": gross_win / gross_loss if gross_loss > 1e-12 else (float("inf") if gross_win > 0 else None),
+        "expectancy_R": float(net.mean()),
+        "total_R": float(net.sum()),
+        "max_drawdown_R": float(drawdowns.max()) if len(drawdowns) else 0.0,
+        "estimated_pnl": float(net.sum() * risk_cash),
+        "avg_win_R": float(wins.mean()) if len(wins) else None,
+        "avg_loss_R": float(losses.mean()) if len(losses) else None,
+    }
+
+
+def backtest_fx_rules(raw: pd.DataFrame, pair: str, pip: float, reward_risk: float = 2.0,
+                      stop_atr: float = 1.5, max_hold_bars: int = 48,
+                      spread_pips: float = 1.5, slippage_per_side_pips: float = 0.2,
+                      commission_round_turn_pips: float = 0.0, risk_cash: float = 10.0) -> dict:
+    """Simulate current FX scanner rules, with next-bar entries and pessimistic same-bar resolution."""
+    if raw is None or len(raw) < 250:
+        raise ValueError("At least 250 completed candles are required for a stable EMA200 backtest.")
+    d = indicators(raw)
+    if len(d) < 30:
+        raise ValueError("Not enough usable candles after indicator calculation.")
+    trades = []
+    last_exit_idx = -1
+    for i in range(len(d) - 1):
+        if i <= last_exit_idx:
+            continue
+        r = d.iloc[i]
+        price, atr, rsi = float(r.close), float(r.ATR), float(r.RSI)
+        if not np.isfinite(atr) or atr <= 0:
+            continue
+        up = price > r.EMA50 > r.EMA200 and r.EMA20 > r.EMA50
+        down = price < r.EMA50 < r.EMA200 and r.EMA20 < r.EMA50
+        bull_macd = r.MACD > r.MACD_SIGNAL
+        bear_macd = r.MACD < r.MACD_SIGNAL
+        near_long = price >= r.EMA20 * 0.997 and price <= r.EMA20 * 1.006
+        near_short = price <= r.EMA20 * 1.003 and price >= r.EMA20 * 0.994
+        break_long = price > r.PRIOR20_HIGH
+        break_short = price < r.PRIOR20_LOW
+        long_signal = up and 48 <= rsi <= 68 and bull_macd and (near_long or break_long)
+        short_signal = down and 32 <= rsi <= 52 and bear_macd and (near_short or break_short)
+        if long_signal == short_signal:  # neither, or ambiguous: skip
+            continue
+        direction = "BUY" if long_signal else "SELL"
+        entry_idx = i + 1
+        entry_bar = d.iloc[entry_idx]
+        entry = float(entry_bar.open)
+        risk_distance = stop_atr * atr
+        if not np.isfinite(entry) or risk_distance <= 0:
+            continue
+        stop = entry - risk_distance if direction == "BUY" else entry + risk_distance
+        target = entry + reward_risk * risk_distance if direction == "BUY" else entry - reward_risk * risk_distance
+        end_idx = min(len(d) - 1, entry_idx + max(1, int(max_hold_bars)) - 1)
+        exit_price = None
+        exit_reason = "TIME EXIT"
+        exit_idx = end_idx
+        for j in range(entry_idx, end_idx + 1):
+            bar = d.iloc[j]
+            hi, lo, op = float(bar.high), float(bar.low), float(bar.open)
+            if direction == "BUY":
+                stop_hit, target_hit = lo <= stop, hi >= target
+                if stop_hit and target_hit:
+                    exit_price, exit_reason = min(op, stop), "STOP (both touched; conservative)"
+                elif stop_hit:
+                    exit_price, exit_reason = min(op, stop), "STOP"
+                elif target_hit:
+                    exit_price, exit_reason = target, "TARGET"
+            else:
+                stop_hit, target_hit = hi >= stop, lo <= target
+                if stop_hit and target_hit:
+                    exit_price, exit_reason = max(op, stop), "STOP (both touched; conservative)"
+                elif stop_hit:
+                    exit_price, exit_reason = max(op, stop), "STOP"
+                elif target_hit:
+                    exit_price, exit_reason = target, "TARGET"
+            if exit_price is not None:
+                exit_idx = j
+                break
+        if exit_price is None:
+            exit_price = float(d.iloc[end_idx].close)
+        cost = _cost_adjusted_trade(direction, entry, float(exit_price), risk_distance, pip,
+                                    spread_pips, slippage_per_side_pips, commission_round_turn_pips)
+        trades.append({
+            "signal_time": d.index[i], "entry_time": d.index[entry_idx], "exit_time": d.index[exit_idx],
+            "pair": pair, "direction": direction, "entry": entry, "stop": stop, "target": target,
+            "exit": float(exit_price), "exit_reason": exit_reason, "risk_pips": risk_distance / pip,
+            **cost,
+        })
+        last_exit_idx = exit_idx
+    return {"trades": trades, "summary": _summarize_backtest(trades, risk_cash), "strategy": "Current FX scanner rules"}
+
+
+def backtest_gold_mtf(m15_raw: pd.DataFrame, h1_raw: pd.DataFrame, h4_raw: pd.DataFrame,
+                      pip: float, price_increment: float, reward_risk: float = 2.0,
+                      max_hold_bars: int = 64, max_entry_wait_bars: int = 8,
+                      spread_pips: float = 20.0, slippage_per_side_pips: float = 2.0,
+                      commission_round_turn_pips: float = 0.0, risk_cash: float = 10.0) -> dict:
+    """Historical simulation of the Gold specialist: completed H1/H4 trend + M15 trigger."""
+    if min(len(m15_raw), len(h1_raw), len(h4_raw)) < 250:
+        raise ValueError("Gold backtest needs at least 250 completed candles on M15, H1 and H4.")
+    m15 = indicators(m15_raw)
+    h1_states = _trend_series_completed(h1_raw, pd.Timedelta(hours=1))
+    h4_states = _trend_series_completed(h4_raw, pd.Timedelta(hours=4))
+    if h1_states.empty or h4_states.empty:
+        raise ValueError("Not enough higher-timeframe history to calculate Gold trend filters.")
+    m15_work = m15.copy()
+    m15_work["available_at"] = m15_work.index + pd.Timedelta(minutes=15)
+    m15_work = pd.merge_asof(m15_work.sort_values("available_at"), h1_states.rename(columns={"trend":"h1_trend"}),
+                             on="available_at", direction="backward")
+    m15_work = pd.merge_asof(m15_work.sort_values("available_at"), h4_states.rename(columns={"trend":"h4_trend"}),
+                             on="available_at", direction="backward")
+    m15_work = m15_work.set_index(m15.index)
+    trades = []
+    last_exit_idx = -1
+    for i in range(0, len(m15_work) - 2):
+        if i <= last_exit_idx:
+            continue
+        r = m15_work.iloc[i]
+        h1_trend = r.get("h1_trend")
+        h4_trend = r.get("h4_trend")
+        if pd.isna(h1_trend) or pd.isna(h4_trend) or h1_trend != h4_trend or h1_trend not in ("BUY", "SELL"):
+            continue
+        direction = str(h1_trend)
+        atr, price, rsi = float(r.ATR), float(r.close), float(r.RSI)
+        if not np.isfinite(atr) or atr <= 0:
+            continue
+        ema_dist = (price - float(r.EMA20)) / atr
+        pullback_buy = -0.15 <= ema_dist <= 0.55
+        pullback_sell = -0.55 <= ema_dist <= 0.15
+        macd_up = r.MACD > r.MACD_SIGNAL
+        macd_down = r.MACD < r.MACD_SIGNAL
+        if i < 1:
+            continue
+        prev = m15_work.iloc[i-1]
+        macd_up = macd_up and float(r.MACD-r.MACD_SIGNAL) > float(prev.MACD-prev.MACD_SIGNAL)
+        macd_down = macd_down and float(r.MACD-r.MACD_SIGNAL) < float(prev.MACD-prev.MACD_SIGNAL)
+        body = abs(float(r.close-r.open))
+        lower_wick = min(float(r.open), float(r.close)) - float(r.low)
+        upper_wick = float(r.high) - max(float(r.open), float(r.close))
+        bullish_rejection = r.close > r.open and lower_wick >= max(body*0.5, atr*0.05)
+        bearish_rejection = r.close < r.open and upper_wick >= max(body*0.5, atr*0.05)
+        atr_hist = m15_work.ATR.iloc[max(0, i-99):i+1]
+        atr_ok = len(atr_hist) >= 30 and float(atr_hist.quantile(0.10)) <= atr <= float(atr_hist.quantile(0.95)) and (float(r.high)-float(r.low)) <= 2.5*atr
+        if direction == "BUY":
+            checks = 48 <= rsi <= 66 and macd_up and pullback_buy and bullish_rejection
+            trigger = float(r.high) + max(float(price_increment), 1e-8)
+            stop = float(m15_work.low.iloc[max(0, i-9):i+1].min()) - 0.15*atr
+            valid = stop < trigger
+        else:
+            checks = 34 <= rsi <= 52 and macd_down and pullback_sell and bearish_rejection
+            trigger = float(r.low) - max(float(price_increment), 1e-8)
+            stop = float(m15_work.high.iloc[max(0, i-9):i+1].max()) + 0.15*atr
+            valid = stop > trigger
+        if not (checks and atr_ok and valid):
+            continue
+        risk_distance = abs(trigger-stop)
+        if risk_distance <= 0:
+            continue
+        # Wait for the stop-entry trigger. If price gaps through it, use the worse open.
+        trigger_idx = None
+        entry = None
+        wait_end = min(len(m15_work)-1, i + max(1, int(max_entry_wait_bars)))
+        for j in range(i+1, wait_end+1):
+            bar = m15_work.iloc[j]
+            if direction == "BUY" and float(bar.high) >= trigger:
+                trigger_idx = j
+                entry = max(trigger, float(bar.open))
+                break
+            if direction == "SELL" and float(bar.low) <= trigger:
+                trigger_idx = j
+                entry = min(trigger, float(bar.open))
+                break
+        if trigger_idx is None or entry is None:
+            continue
+        # Keep the structural stop distance fixed from the trigger; gap entries enlarge risk.
+        actual_risk = entry-stop if direction == "BUY" else stop-entry
+        if actual_risk <= 0:
+            continue
+        target = entry + reward_risk*actual_risk if direction == "BUY" else entry - reward_risk*actual_risk
+        end_idx = min(len(m15_work)-1, trigger_idx + max(1, int(max_hold_bars))-1)
+        exit_price = None
+        exit_reason = "TIME EXIT"
+        exit_idx = end_idx
+        for j in range(trigger_idx, end_idx+1):
+            bar = m15_work.iloc[j]
+            hi, lo, op = float(bar.high), float(bar.low), float(bar.open)
+            if direction == "BUY":
+                stop_hit, target_hit = lo <= stop, hi >= target
+                if stop_hit and target_hit:
+                    exit_price, exit_reason = min(op, stop), "STOP (both touched; conservative)"
+                elif stop_hit:
+                    exit_price, exit_reason = min(op, stop), "STOP"
+                elif target_hit:
+                    exit_price, exit_reason = target, "TARGET"
+            else:
+                stop_hit, target_hit = hi >= stop, lo <= target
+                if stop_hit and target_hit:
+                    exit_price, exit_reason = max(op, stop), "STOP (both touched; conservative)"
+                elif stop_hit:
+                    exit_price, exit_reason = max(op, stop), "STOP"
+                elif target_hit:
+                    exit_price, exit_reason = target, "TARGET"
+            if exit_price is not None:
+                exit_idx = j
+                break
+        if exit_price is None:
+            exit_price = float(m15_work.close.iloc[end_idx])
+        cost = _cost_adjusted_trade(direction, float(entry), float(exit_price), float(actual_risk), pip,
+                                    spread_pips, slippage_per_side_pips, commission_round_turn_pips)
+        trades.append({
+            "signal_time": m15_work.index[i], "entry_time": m15_work.index[trigger_idx], "exit_time": m15_work.index[exit_idx],
+            "pair": "XAU/USD", "direction": direction, "entry": float(entry), "stop": float(stop), "target": float(target),
+            "exit": float(exit_price), "exit_reason": exit_reason, "risk_pips": actual_risk/pip,
+            **cost,
+        })
+        last_exit_idx = exit_idx
+    return {"trades": trades, "summary": _summarize_backtest(trades, risk_cash), "strategy": "Gold MTF specialist rules"}
+
+
+def split_backtest_results(result: dict, holdout_fraction: float = 0.30, risk_cash: float = 10.0) -> dict:
+    """Chronological holdout: last portion is reported separately from earlier history."""
+    trades = result.get("trades", [])
+    if not trades:
+        return {"all": result["summary"], "development": _summarize_backtest([], risk_cash), "holdout": _summarize_backtest([], risk_cash), "cutoff": None}
+    times = sorted(pd.Timestamp(t["signal_time"]) for t in trades)
+    cut_index = min(max(1, int(len(times) * (1.0 - holdout_fraction))), len(times)-1) if len(times) > 1 else 0
+    cutoff = times[cut_index] if cut_index < len(times) else times[-1]
+    dev = [t for t in trades if pd.Timestamp(t["signal_time"]) < cutoff]
+    test = [t for t in trades if pd.Timestamp(t["signal_time"]) >= cutoff]
+    return {"all": result["summary"], "development": _summarize_backtest(dev, risk_cash),
+            "holdout": _summarize_backtest(test, risk_cash), "cutoff": cutoff}
+
+def build_projection_chart(raw: pd.DataFrame, forecast: dict, pair: str, interval: str):
     hist = raw.tail(100).copy()
     ind = indicators(hist)
     last_time = hist.index[-1]
@@ -437,64 +885,23 @@ def build_projection_chart(raw: pd.DataFrame, forecast: dict, pair: str, interva
         name="OANDA candles", increasing_line_color="#16a34a", decreasing_line_color="#ef4444"
     ))
     if len(ind):
-        fig.add_trace(go.Scatter(x=ind.index, y=ind.EMA20, name="EMA 20", line=dict(color="#f59e0b", width=1.3)))
-        fig.add_trace(go.Scatter(x=ind.index, y=ind.EMA50, name="EMA 50", line=dict(color="#8b5cf6", width=1.3)))
-
+        fig.add_trace(go.Scatter(x=ind.index, y=ind.EMA20, name="EMA 20", line=dict(color="#f59e0b", width=1.2)))
+        fig.add_trace(go.Scatter(x=ind.index, y=ind.EMA50, name="EMA 50", line=dict(color="#8b5cf6", width=1.2)))
+    last_time = hist.index[-1]
     start_x = [last_time] + future_times
     center_y = [forecast["price"]] + list(forecast["center"])
     upper_y = [forecast["price"]] + list(forecast["upper"])
     lower_y = [forecast["price"]] + list(forecast["lower"])
-    fig.add_trace(go.Scatter(x=start_x, y=upper_y, mode="lines", line=dict(width=0),
-                             showlegend=False, hoverinfo="skip", name="Upper scenario"))
-    fig.add_trace(go.Scatter(x=start_x, y=lower_y, mode="lines", line=dict(width=0),
-                             fill="tonexty", fillcolor="rgba(59,130,246,0.16)",
-                             name="Forecast range", hoverinfo="skip"))
-    fig.add_trace(go.Scatter(x=start_x, y=center_y, mode="lines+markers",
-                             name="Central projection",
-                             line=dict(color="#38bdf8", width=3, dash="dash"), marker=dict(size=5)))
-    fig.add_hline(y=forecast["price"], line_dash="dot", line_color="#9ca3af",
-                  annotation_text="Last completed close", annotation_position="top left")
-
-    # Mark recent 20-candle support and resistance, excluding the current candle.
-    sr = hist.iloc[:-1].tail(20)
-    if not sr.empty:
-        support = float(sr["low"].min())
-        resistance = float(sr["high"].max())
-        fig.add_hline(y=support, line_dash="dot", line_color="#a78bfa", opacity=0.8,
-                      annotation_text=f"Support · {fmt_price(pair, support)}", annotation_position="bottom left")
-        fig.add_hline(y=resistance, line_dash="dot", line_color="#a78bfa", opacity=0.8,
-                      annotation_text=f"Resistance · {fmt_price(pair, resistance)}", annotation_position="top left")
-
-    # Overlay actionable levels for the selected BUY/SELL candidate.
-    signal = "WAIT"
-    if trade_plan:
-        signal = str(trade_plan.get("Signal", "WAIT"))
-        level_specs = [
-            ("Entry", "Entry", "#facc15", "solid"),
-            ("Stop", "Stop loss", "#fb7185", "dash"),
-            ("Target_1", "TP1", "#4ade80", "dash"),
-            ("Target_2", "TP2", "#22c55e", "dash"),
-            ("Target_3", "TP3", "#16a34a", "dash"),
-        ]
-        for key, label, line_color, dash in level_specs:
-            value = trade_plan.get(key)
-            try:
-                level = float(value)
-            except (TypeError, ValueError):
-                continue
-            if np.isfinite(level):
-                fig.add_hline(y=level, line_dash=dash, line_color=line_color, line_width=1.8,
-                              annotation_text=f"{label} · {fmt_price(pair, level)}",
-                              annotation_position="right")
-
-    title_suffix = f"{signal} trade plan" if signal in {"BUY", "SELL"} else "market scenario"
+    fig.add_trace(go.Scatter(x=start_x, y=upper_y, mode="lines", line=dict(width=0), showlegend=False, hoverinfo="skip", name="Upper scenario"))
+    fig.add_trace(go.Scatter(x=start_x, y=lower_y, mode="lines", line=dict(width=0), fill="tonexty", fillcolor="rgba(59,130,246,0.13)", name="Scenario range", hoverinfo="skip"))
+    fig.add_trace(go.Scatter(x=start_x, y=center_y, mode="lines+markers", name="Central projection", line=dict(color="#38bdf8", width=3, dash="dash"), marker=dict(size=5)))
+    fig.add_hline(y=forecast["price"], line_dash="dot", line_color="gray", annotation_text="Last completed close")
     fig.update_layout(
-        title=f"{pair} · {title_suffix} + {forecast['horizon']}-candle projection",
-        height=700, template="plotly_dark", xaxis_rangeslider_visible=False,
+        title=f"{pair} · OANDA candlesticks + {forecast['horizon']}-candle projection",
+        height=620, template="plotly_dark", xaxis_rangeslider_visible=False,
         legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
-        margin=dict(l=20, r=145, t=85, b=20),
-        yaxis_title="Price", hovermode="x unified",
-        xaxis_title="OANDA completed candles → projected candles",
+        margin=dict(l=15, r=15, t=75, b=15),
+        yaxis_title="Price", hovermode="x unified"
     )
     return fig
 
@@ -520,525 +927,858 @@ def scan_pairs(pairs, interval, token, environment, timeframe):
     output.sort(key=lambda x: (x["Signal"] != "WAIT", x["Score"]), reverse=True)
     return output, errors
 
-# Narwhal calendar: currency codes mapped to Narwhal's ISO alpha-3 country filters.
-CURRENCY_COUNTRY = {
-    "USD": "USA", "CAD": "CAN", "GBP": "GBR", "EUR": "EMU",
-    "JPY": "JPN", "CHF": "CHE", "AUD": "AUS", "NZD": "NZL",
-}
-ALL_CALENDAR_COUNTRIES = tuple(sorted(set(CURRENCY_COUNTRY.values())))
-GOLD_INSTRUMENT = "XAU/USD"
-LOCAL_TZ = ZoneInfo("America/Toronto")
-
-
-@st.cache_data(ttl=600, show_spinner=False)
-def fetch_narwhal_calendar(api_key: str, countries: tuple, start_date: str, end_date: str):
-    """Fetch one shared calendar snapshot; the same cached payload serves all scan tabs."""
-    url = "https://api.narwhalapi.com/v1/economics/calendar"
-    params = [("countries", country) for country in countries]
-    params.extend([("start_date", start_date), ("end_date", end_date), ("limit", "100")])
-    headers = {"Authorization": f"Bearer {api_key}", "Accept": "application/json"}
-    releases = []
-    cursor = None
-    for _ in range(3):  # Normally one request; page only if the API reports more results.
-        page_params = list(params)
-        if cursor:
-            page_params.append(("cursor", cursor))
-        response = requests.get(url, headers=headers, params=page_params, timeout=20)
-        if response.status_code == 401:
-            raise RuntimeError("Narwhal rejected this API key (401). Check or replace the saved key.")
-        if response.status_code == 402:
-            raise RuntimeError("Narwhal account has no remaining API credit (402). Check its dashboard.")
-        if response.status_code == 429:
-            raise RuntimeError("Narwhal rate limit reached (429). Wait before refreshing the calendar.")
-        if not response.ok:
-            raise RuntimeError(f"Narwhal calendar request failed ({response.status_code}): {response.text[:300]}")
-        payload = response.json()
-        releases.extend(payload.get("releases", []))
-        cursor = payload.get("next_cursor")
-        if not cursor:
-            break
-    return releases
-
-
-def currencies_for_instrument(instrument: str) -> set:
-    if instrument == GOLD_INSTRUMENT:
-        return {"USD"}
-    return set(instrument.split("/"))
-
-
-def relevant_releases(instrument: str, releases: list) -> list:
-    countries = {CURRENCY_COUNTRY[c] for c in currencies_for_instrument(instrument) if c in CURRENCY_COUNTRY}
-    selected = [r for r in releases if r.get("country") in countries and r.get("status") != "cancelled"]
-    def sort_key(release):
-        if release.get("at"):
-            try:
-                return pd.Timestamp(release["at"]).timestamp()
-            except Exception:
-                pass
-        between = release.get("between") or []
-        date_value = release.get("date") or (between[0] if between else None) or release.get("by") or "9999-12-31"
-        try:
-            return pd.Timestamp(date_value).timestamp()
-        except Exception:
-            return float("inf")
-    return sorted(selected, key=sort_key)
-
-
-def release_local_time(release: dict) -> str:
-    if release.get("at"):
-        try:
-            when = pd.Timestamp(release["at"]).to_pydatetime()
-            if when.tzinfo is None:
-                when = when.replace(tzinfo=timezone.utc)
-            return when.astimezone(LOCAL_TZ).strftime("%b %d · %I:%M %p %Z")
-        except Exception:
-            return str(release.get("at"))
-    if release.get("date"):
-        return f"{release['date']} · time not supplied"
-    if release.get("between"):
-        span = release["between"]
-        return f"Date window: {span[0]} to {span[-1]} · exact day/time not supplied"
-    if release.get("by"):
-        return f"Deadline: by {release['by']} · exact time not supplied"
-    return "Publisher has not supplied a date/time"
-
-
-def event_minutes_from_now(release: dict):
-    if not release.get("at"):
-        return None
-    try:
-        event_time = pd.Timestamp(release["at"]).to_pydatetime()
-        if event_time.tzinfo is None:
-            event_time = event_time.replace(tzinfo=timezone.utc)
-        return (event_time - datetime.now(timezone.utc)).total_seconds() / 60
-    except Exception:
-        return None
-
-
-def release_importance(release: dict) -> str:
-    supplied = str(release.get("importance", "")).lower()
-    if supplied in {"high", "medium", "low"}:
-        return supplied
-    # Fallback based on Narwhal's documented topic-to-importance rules.
-    topic = str(release.get("topic", "")).lower()
-    high_topics = {"policy_rate", "consumer_prices", "gdp", "labour_force", "employment"}
-    medium_topics = {
-        "producer_prices", "jobless_claims", "wages", "industrial_production",
-        "manufacturing", "services", "retail_sales", "merchandise_trade",
-        "balance_of_payments", "consumer_confidence", "business_confidence", "policy_minutes"
-    }
-    if topic in high_topics:
-        return "high"
-    if topic in medium_topics:
-        return "medium"
-    return "low"
-
-
-def event_countdown_text(release: dict) -> str:
-    minutes = event_minutes_from_now(release)
-    if minutes is None:
-        return ""
-    if minutes >= 0:
-        total = int(minutes)
-        if total >= 1440:
-            return f"in {total // 1440}d {(total % 1440) // 60}h"
-        if total >= 60:
-            return f"in {total // 60}h {total % 60}m"
-        return f"in {total}m"
-    elapsed = int(abs(minutes))
-    if elapsed >= 60:
-        return f"released {elapsed // 60}h {elapsed % 60}m ago"
-    return f"released {elapsed}m ago"
-
-
-def event_values_text(release: dict) -> str:
-    values = release.get("values") or []
-    parts = []
-    for value in values[:2]:
-        fields = []
-        for key, label in (("actual", "Actual"), ("consensus", "Forecast"), ("previous", "Previous")):
-            if value.get(key) is not None:
-                fields.append(f"{label}: {value[key]}")
-        if fields:
-            parts.append(" · ".join(fields))
-    return " | ".join(parts)
-
-
-def pair_news_status(instrument: str, releases: list) -> tuple[str, list]:
-    matched = relevant_releases(instrument, releases)
-    now_window = []
-    for item in matched:
-        minutes = event_minutes_from_now(item)
-        importance = release_importance(item)
-        if minutes is None:
-            continue
-        # Short caution windows around scheduled releases; this is a risk flag, not a direction call.
-        before, after = (45, 15) if importance == "high" else (20, 10) if importance == "medium" else (0, 0)
-        if -after <= minutes <= before:
-            now_window.append(item)
-    if now_window:
-        high = any(release_importance(x) == "high" for x in now_window)
-        return ("HIGH-IMPACT EVENT WINDOW" if high else "EVENT WINDOW", now_window)
-    today = datetime.now(timezone.utc).date().isoformat()
-    high_today_no_time = [x for x in matched if release_importance(x) == "high"
-                          and x.get("date") == today and not x.get("at")]
-    if high_today_no_time:
-        return ("High-impact release today (publisher did not supply a time)", high_today_no_time[:3])
-    high_upcoming = [x for x in matched if release_importance(x) == "high"
-                     and event_minutes_from_now(x) is not None and event_minutes_from_now(x) > 0]
-    if high_upcoming:
-        return ("High-impact event upcoming", high_upcoming[:3])
-    return ("No immediate high-impact event identified", [])
-
-
-def render_pair_news(instrument: str, api_key: str, releases: list | None = None):
-    st.markdown(f"**Economic news affecting {instrument}**")
-    if not api_key:
-        st.info("Add and save your Narwhal API key in the sidebar to show economic-calendar events.")
-        return
-    if releases is None:
-        try:
-            today = datetime.now(timezone.utc).date()
-            releases = fetch_narwhal_calendar(
-                api_key, ALL_CALENDAR_COUNTRIES,
-                today.isoformat(), (today + timedelta(days=14)).isoformat()
-            )
-        except Exception as exc:
-            st.warning(f"Economic calendar unavailable: {exc}")
-            return
-    matched = relevant_releases(instrument, releases)
-    status, caution_events = pair_news_status(instrument, releases)
-    if caution_events:
-        labels = ", ".join(f"{x.get('name', 'Economic release')} ({release_importance(x)})" for x in caution_events[:2])
-        st.warning(f"{status}: {labels}. Consider avoiding a fresh entry until volatility settles.")
-    else:
-        st.caption(status)
-    if not matched:
-        st.caption("No matching releases were returned for this instrument in the current 14-day calendar window.")
-        return
-    shown = 0
-    for release in matched:
-        mins = event_minutes_from_now(release)
-        # Keep upcoming events and very recent published events visible; do not invent times for date-only records.
-        if mins is not None and mins < -30 and release.get("status") != "published":
-            continue
-        if release.get("date") and release.get("date") < datetime.now(timezone.utc).date().isoformat():
-            continue
-        importance = release_importance(release).upper()
-        basis = " · indicative date" if release.get("date_basis") == "indicative" else ""
-        details = event_values_text(release)
-        countdown = event_countdown_text(release)
-        countdown_label = f" · {countdown}" if countdown else ""
-        title = f"{importance} · {release.get('name', 'Economic release')} · {release_local_time(release)}{countdown_label}{basis}"
-        st.write(title)
-        if details:
-            st.caption(details)
-        if release.get("notice"):
-            st.caption(str(release["notice"]))
-        shown += 1
-        if shown >= 6:
-            break
-    if shown == 0:
-        st.caption("No upcoming timed releases in the current calendar window. Date-only notices may still appear above when scheduled for today.")
-
-
-@st.cache_data(ttl=60, show_spinner=False)
-def fetch_quote_to_usd(token: str, environment: str, quote_currency: str) -> float:
-    """Return USD value of one unit of quote currency using OANDA pricing."""
-    if quote_currency == "USD":
-        return 1.0
-    account_id = get_oanda_account_id(token, environment)
-    candidates = [f"{quote_currency}_USD", f"USD_{quote_currency}"]
-    response = requests.get(
-        f"{oanda_base_url(environment)}/v3/accounts/{account_id}/pricing",
-        headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
-        params={"instruments": ",".join(candidates)}, timeout=15
-    )
-    if not response.ok:
-        raise RuntimeError(f"OANDA conversion-rate lookup failed ({response.status_code}).")
-    prices = response.json().get("prices", [])
-    mids = {}
-    for price in prices:
-        instrument = price.get("instrument", "").replace("_", "/")
-        try:
-            bid = float(price.get("bids", [{}])[0].get("price"))
-            ask = float(price.get("asks", [{}])[0].get("price"))
-            mids[instrument] = (bid + ask) / 2
-        except Exception:
-            continue
-    direct = f"{quote_currency}/USD"
-    inverse = f"USD/{quote_currency}"
-    if direct in mids and mids[direct] > 0:
-        return mids[direct]
-    if inverse in mids and mids[inverse] > 0:
-        return 1.0 / mids[inverse]
-    raise RuntimeError(f"OANDA did not return a conversion quote for {quote_currency}/USD.")
-
-
-def estimate_position_size(instrument: str, entry: float, stop: float, risk_cash: float,
-                           token: str, environment: str):
-    if instrument == GOLD_INSTRUMENT:
-        raise RuntimeError("Gold contract/units can differ by broker account. Use the USD risk amount and confirm XAU/USD unit specifications in OANDA before sizing.")
-    quote_currency = instrument.split("/")[1]
-    quote_to_usd = fetch_quote_to_usd(token, environment, quote_currency)
-    loss_per_unit_usd = abs(entry - stop) * quote_to_usd
-    if loss_per_unit_usd <= 0:
-        raise RuntimeError("Stop distance is not valid.")
-    units = risk_cash / loss_per_unit_usd
-    return units, units / 100000.0
-
-
-def estimated_duration_text(item: dict, interval: str) -> str:
-    distance = abs(float(item["Target_1"]) - float(item["Entry"]))
-    usual_move = float(item["Typical_move_pips"]) * pip_size(item["Pair"])
-    if distance <= 0 or usual_move <= 0:
-        return "Unavailable"
-    # Planning convention: assume only 25–75% of typical candle movement is progress toward target.
-    middle_bars = distance / (usual_move * 0.50)
-    minutes_per_candle = 15 if interval == "15min" else 1440
-    total_minutes = middle_bars * minutes_per_candle
-    if interval == "1day":
-        return f"about {middle_bars:.1f} trading days (middle scenario)"
-    if total_minutes < 60:
-        return f"about {total_minutes:.0f} minutes (middle scenario)"
-    return f"about {total_minutes / 60:.1f} trading hours (middle scenario)"
-
-
 with st.sidebar:
     st.header("Scanner controls")
-    st.caption("Market data provider: OANDA v20 · Economic calendar: Narwhal API")
+    st.caption("Market data provider: OANDA v20")
     st.selectbox("OANDA environment", ["practice", "live"], index=1,
                  format_func=lambda x: "Practice / demo" if x == "practice" else "Live account",
                  key="oanda_environment",
-                 help="The scanner reads market data only. It does not place orders.")
+                 help="Set to Live because you use a live OANDA account. The scanner only reads market data and does not place orders.")
     st.text_input("OANDA API access token", type="password", key="oanda_token",
-                  help="Paste your OANDA personal access token. Save it below to reuse it after restarting.")
+                  help="Paste your OANDA personal access token. Prefer Streamlit Secrets for a deployed app.")
     token = oanda_token_value()
     environment = oanda_environment_value()
-    save_col, delete_col = st.columns(2)
-    with save_col:
-        if st.button("Save OANDA key", use_container_width=True, key="save_oanda_key"):
-            try:
-                location = save_credential("oanda_token", st.session_state.get("oanda_token", ""))
-                st.success(f"OANDA key saved in your {location}.")
-                st.rerun()
-            except Exception as exc:
-                st.error(str(exc))
-    with delete_col:
-        st.button("Forget OANDA", use_container_width=True, key="delete_oanda_key", on_click=forget_oanda_key)
     if token:
-        st.caption("OANDA key available · account ID detected automatically")
+        st.caption("OANDA token entered · account ID will be detected automatically")
     else:
-        st.caption("Enter and save your OANDA live-account API token to enable market-data scans.")
-
-    st.divider()
-    st.subheader("Economic calendar")
-    st.text_input("Narwhal API key", type="password", key="narwhal_api_key",
-                  help="Enter once and save. The scanner uses it for scheduled economic releases.")
-    narwhal_key = narwhal_token_value()
-    nsave, ndelete = st.columns(2)
-    with nsave:
-        if st.button("Save news key", use_container_width=True, key="save_narwhal_key"):
-            try:
-                location = save_credential("narwhal_api_key", st.session_state.get("narwhal_api_key", ""))
-                st.success(f"Narwhal key saved in your {location}.")
-                st.rerun()
-            except Exception as exc:
-                st.error(str(exc))
-    with ndelete:
-        st.button("Forget news key", use_container_width=True, key="delete_narwhal_key", on_click=forget_narwhal_key)
-    st.caption("Narwhal calendar is cached for 10 minutes and shared across all scan sections.")
-
+        st.caption("Add your OANDA live-account API token to enable market-data scans")
     st.divider()
     capital = st.number_input("Account capital (USD)", min_value=50.0, max_value=1000000.0,
-                              value=500.0, step=50.0)
+                              value=1000.0, step=50.0)
     risk_pct = st.slider("Risk per trade (%)", min_value=0.25, max_value=2.0, value=1.0, step=0.25)
     risk_cash = capital * risk_pct / 100
     st.metric("Planned risk per trade", f"${risk_cash:.2f}")
-    pair_count = st.selectbox("Forex scan universe", [6, 12, 28], index=0,
+    pair_count = st.selectbox("Scan universe", [6, 12, 28], index=0,
                               format_func=lambda x: f"{x} major pairs" if x == 6 else ("12 liquid pairs" if x == 12 else "28 major + cross pairs"))
     selected_pairs = PAIRS[:pair_count]
-    st.caption("Manual scans only. OANDA candles are cached for 60 seconds.")
+    st.caption("Each pair uses one API request per scan. Requests are spaced to reduce rate-limit errors.")
     st.divider()
-    st.caption("Saved keys stay on this computer. The app uses the OS credential store when available; otherwise it uses a local user-profile file that is not encrypted. Do not share or sync that file.")
+    st.caption("OANDA market-data connection only. No orders are placed by this scanner.")
 
-
-tab_fx_intra, tab_fx_swing, tab_gold_intra, tab_gold_swing = st.tabs([
-    "⚡ Forex Intraday", "📈 Forex Swing", "🥇 Gold Intraday", "🥇 Gold Swing"
+tab_intraday, tab_swing, tab_gold, tab_risk, tab_duration, tab_prediction, tab_tracker, tab_lab = st.tabs([
+    "⚡ Intraday scanner", "📈 Swing scanner", "🥇 Gold specialist", "🧮 Position sizing", "⏳ Trade duration calculator", "🔮 Pro prediction engine", "📌 Saved trades", "🧪 Strategy Lab"
 ])
 
-
-def show_scan(tab, label: str, interval: str, pairs: list, state_id: str):
+def show_scan(tab, label, interval):
     with tab:
         st.subheader(label)
         interval_label = "15-minute candles" if interval == "15min" else "daily candles"
-        asset_label = "XAU/USD" if pairs == [GOLD_INSTRUMENT] else "forex pairs"
-        st.caption(f"{asset_label} · {interval_label} · OANDA completed candles · economic news, risk sizing and trade-duration estimates are integrated below.")
+        st.caption(f"Chart interval: {interval_label} · Up to 300 completed OANDA candles. Signals are watchlist ideas, not orders.")
         with st.expander("Technical terms explained in simple language"):
             st.markdown("""
-            - **RSI:** A 0–100 gauge of recent buying versus selling pressure.
-            - **ATR:** Typical candle movement; it measures volatility, not direction.
-            - **EMA:** Smoothed average-price lines used to assess short- and long-term trend.
-            - **MACD:** A momentum comparison between faster and slower price averages.
-            - **Stop-loss:** The planned level used to limit a trade loss.
-            - **Targets:** Planned profit-taking levels; none is guaranteed to be reached.
-            - **A/B/C/D grade:** How strongly the scanner's rules agree. It is not a win probability.
+            - **RSI — buying/selling pressure:** A 0–100 reading showing which side has been stronger recently. It can show when a move is stretched, but it does not predict a reversal.
+            - **ATR — typical movement:** An estimate of how far price usually moves in one candle. It measures movement, not direction.
+            - **EMA — average price line:** A smoothed line that helps show price direction. The 20 line reacts faster; the 50 and 200 show broader direction.
+            - **MACD — momentum check:** Compares faster and slower averages to show whether upward or downward momentum is strengthening.
+            - **Pip:** A small standard unit of currency movement. Most pairs use 0.0001; yen pairs usually use 0.01.
+            - **Breakout:** Price moves above a recent high. A breakdown is a move below a recent low.
+            - **Stop-loss:** The planned exit level intended to limit a loss.
+            - **Target:** A planned price level where you may take profit. It is not guaranteed to be reached.
+            - **A/B/C/D grade:** A summary of how many scanner rules agree. It is not a win rate or a probability of profit.
             """)
         if not token:
-            st.warning("Add your OANDA API token in the sidebar to scan the market.")
+            st.warning("Add your OANDA live-account API token in the sidebar to use the currency scanner. The trade-duration calculator works without an API token.")
+            st.markdown("""
+            1. Sign in to your existing [OANDA account](https://www.oanda.com/).
+            2. Open OANDA Hub → Trading Tools → OANDA API (or Manage API Access).
+            3. Generate and securely save your **live-account** API token.
+            4. Paste it into the password field and keep the environment set to **Live account**.
+
+            **Security:** Your API token is sensitive and can authorize account actions. Never share it in chat or commit it to GitHub. Prefer Streamlit Secrets.
+            """)
             return
         c1, c2 = st.columns([1, 3])
         with c1:
-            run_scan = st.button(f"Scan {label}", type="primary", key=f"scan_{state_id}", use_container_width=True)
+            go = st.button(f"Scan {label}", type="primary", key=f"scan_{interval}", use_container_width=True)
         with c2:
-            st.caption("Manual scan only. No background polling and no automatic orders.")
-        state_key = f"results_{state_id}"
-        errors_key = f"errors_{state_id}"
-        if run_scan:
+            st.caption("Manual scans only. Refresh when you want a new snapshot; this avoids burning API credits in the background.")
+        state_key = f"results_{interval}"
+        errors_key = f"errors_{interval}"
+        if go:
             fetch_candles.clear()
-            with st.spinner("Fetching OANDA candles and calculating setups…"):
-                results, errors = scan_pairs(pairs, interval, token, environment, label)
+            with st.spinner("Scanning selected currency pairs…"):
+                results, errors = scan_pairs(selected_pairs, interval, token, environment, label)
             st.session_state[state_key] = results
             st.session_state[errors_key] = errors
-            st.session_state[f"time_{state_id}"] = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+            st.session_state[f"time_{interval}"] = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
         results = st.session_state.get(state_key, [])
         errors = st.session_state.get(errors_key, [])
-        if not results:
-            if errors:
-                st.warning("No results were produced. Check the OANDA API key, environment and instrument availability.")
-                with st.expander(f"Provider messages ({len(errors)})"):
-                    for error in errors:
-                        st.write("• " + error)
+        if results:
+            stamp = st.session_state.get(f"time_{interval}", "")
+            a_count = sum(x["Grade"] == "A" and x["Signal"] != "WAIT" for x in results)
+            buys = sum(x["Signal"] == "BUY" for x in results)
+            sells = sum(x["Signal"] == "SELL" for x in results)
+            m1, m2, m3, m4 = st.columns(4)
+            m1.metric("Pairs analysed", len(results))
+            m2.metric("BUY setups", buys)
+            m3.metric("SELL setups", sells)
+            m4.metric("Best-quality setups", a_count)
+            st.caption(f"Last scan: {stamp}")
+            actionable = [x for x in results if x["Signal"] != "WAIT"]
+            if not actionable:
+                st.warning("No confirmed entry setup passed all rules. Do not force a trade.")
+            elif a_count:
+                st.success(f"{a_count} high-quality setup(s) matched the scanner rules. Check trading costs, news and the live price before considering a trade.")
             else:
-                st.info("Press the scan button to generate current setups.")
-            if narwhal_key:
-                with st.expander("Economic calendar for this section", expanded=False):
-                    try:
-                        today = datetime.now(timezone.utc).date()
-                        releases = fetch_narwhal_calendar(narwhal_key, ALL_CALENDAR_COUNTRIES, today.isoformat(), (today + timedelta(days=14)).isoformat())
-                        render_pair_news(GOLD_INSTRUMENT if pairs == [GOLD_INSTRUMENT] else pairs[0], narwhal_key, releases)
-                    except Exception as exc:
-                        st.warning(f"Economic calendar unavailable: {exc}")
-            return
+                st.info("Some possible setups appeared, but none met the highest quality level. Treat them as watchlist candidates.")
+            st.subheader("Top 3 trade picks · with prediction charts")
+            top_picks = actionable[:3]
+            if not top_picks:
+                st.info("No BUY or SELL setups are confirmed right now. Prediction charts will appear here when qualifying picks are found.")
+            else:
+                st.caption("Ranked by scanner rule-match score. Charts show completed OANDA candles, a statistical central projection and an ATR-scaled scenario range. These are scenarios, not guaranteed outcomes.")
+                cards = st.columns(len(top_picks))
+                for rank, (col, item) in enumerate(zip(cards, top_picks), start=1):
+                    with col:
+                        color = "good" if item["Signal"] == "BUY" else "bad"
+                        st.markdown(f"**#{rank} {item['Pair']}** · <span class='{color}'>{item['Signal']}</span>", unsafe_allow_html=True)
+                        st.markdown(f"**{item['Grade']} · {item['Score']}/100 strength**")
+                        st.caption(item["Setup"])
+                        st.write(f"Entry: `{fmt_price(item['Pair'], item['Entry'])}`")
+                        st.write(f"Stop: `{fmt_price(item['Pair'], item['Stop'])}`")
+                        st.write(f"Target 1: `{fmt_price(item['Pair'], item['Target_1'])}`")
+                        st.write(f"Target 2: `{fmt_price(item['Pair'], item['Target_2'])}`")
+                        st.write(f"Stop distance: `{item['Risk_pips']:.1f} pips`")
+                        st.write(f"Buying/selling pressure: {item['Pressure']:.1f}/100")
+                        st.write(f"Typical movement: {item['Typical_move_pips']:.1f} pips/candle")
+                        if st.button("＋ Save this setup", key=f"save_pick_{interval}_{rank}_{item['Pair']}", use_container_width=True):
+                            try:
+                                trade_id = save_scanner_pick(item, f"{label} scanner")
+                                st.success(f"Saved to Trade Tracker · ID {trade_id}")
+                            except Exception as exc:
+                                st.error(f"Could not save trade: {exc}")
 
-        stamp = st.session_state.get(f"time_{state_id}", "")
-        actionable = [x for x in results if x["Signal"] != "WAIT"]
-        buys = sum(x["Signal"] == "BUY" for x in results)
-        sells = sum(x["Signal"] == "SELL" for x in results)
-        top_quality = sum(x["Grade"] == "A" and x["Signal"] != "WAIT" for x in results)
-        m1, m2, m3, m4 = st.columns(4)
-        m1.metric("Instruments analysed", len(results))
-        m2.metric("BUY setups", buys)
-        m3.metric("SELL setups", sells)
-        m4.metric("A-grade setups", top_quality)
-        st.caption(f"Last scan: {stamp}")
-        if not actionable:
-            st.warning("No confirmed entry setup passed all scanner rules. Do not force a trade.")
-        elif top_quality:
-            st.success(f"{top_quality} A-grade setup(s) matched the scanner rules. Check event risk, spread and live price before considering an entry.")
-        else:
-            st.info("Possible setups appeared, but none met the scanner's A-grade rules.")
-
-        releases = []
-        calendar_error = None
-        if narwhal_key:
-            try:
-                today = datetime.now(timezone.utc).date()
-                releases = fetch_narwhal_calendar(narwhal_key, ALL_CALENDAR_COUNTRIES,
-                                                  today.isoformat(), (today + timedelta(days=14)).isoformat())
-            except Exception as exc:
-                calendar_error = str(exc)
-
-        st.subheader("Top trade candidates")
-        top_picks = actionable[:3]
-        if not top_picks:
-            st.caption("No BUY or SELL candidates are confirmed right now. The news panel below still shows relevant scheduled events.")
-        for rank, item in enumerate(top_picks, start=1):
-            with st.container():
-                left, right = st.columns([1.2, 1])
-                with left:
-                    signal_colour = "good" if item["Signal"] == "BUY" else "bad"
-                    st.markdown(f"### #{rank} {item['Pair']} · <span class='{signal_colour}'>{item['Signal']}</span>", unsafe_allow_html=True)
-                    st.markdown(f"**{item['Grade']} grade · {item['Score']}/100 rule-match score**")
-                    st.write(item["Setup"])
-                    st.write(f"Entry: `{fmt_price(item['Pair'], item['Entry'])}`  ·  Stop: `{fmt_price(item['Pair'], item['Stop'])}`")
-                    st.write(f"TP1: `{fmt_price(item['Pair'], item['Target_1'])}`  ·  TP2: `{fmt_price(item['Pair'], item['Target_2'])}`  ·  TP3: `{fmt_price(item['Pair'], item['Target_3'])}`")
-                    unit_word = "price points" if item["Pair"] == GOLD_INSTRUMENT else "pips"
-                    st.caption(f"Stop distance: {item['Risk_pips']:.1f} {unit_word} · Typical candle movement: {item['Typical_move_pips']:.1f} {unit_word}")
-                    st.caption(f"RSI: {item['Pressure']:.1f}/100 · Expected TP1 timing: {estimated_duration_text(item, interval)}. This is a planning estimate, not a forecast.")
-                    planned_risk = capital * risk_pct / 100
-                    try:
-                        units, lots = estimate_position_size(item["Pair"], float(item["Entry"]), float(item["Stop"]), planned_risk, token, environment)
-                        st.metric("Indicative position size", f"{units:,.0f} units", f"about {lots:.3f} standard lots")
-                        st.caption(f"Designed around ${planned_risk:.2f} planned risk ({risk_pct:.2f}% of ${capital:,.2f}). Actual loss may differ due to spread, slippage and conversion changes.")
-                    except Exception as exc:
-                        st.info(f"Position sizing: {exc}")
-                    if narwhal_key and not calendar_error:
-                        news_status, _events = pair_news_status(item["Pair"], releases)
-                        if news_status == "HIGH-IMPACT EVENT WINDOW":
-                            st.warning(news_status)
-                        elif news_status == "EVENT WINDOW":
-                            st.warning(news_status)
-                        else:
-                            st.caption(f"News check: {news_status}")
-                    elif calendar_error:
-                        st.caption(f"News check unavailable: {calendar_error}")
-                    else:
-                        st.caption("News check: add a Narwhal API key in the sidebar.")
-                with right:
-                    with st.expander("Economic events affecting this trade", expanded=False):
-                        if calendar_error:
-                            st.warning(calendar_error)
-                        else:
-                            render_pair_news(item["Pair"], narwhal_key, releases)
-                    with st.expander("Prediction chart and model validation", expanded=(rank == 1)):
+                for rank, item in enumerate(top_picks, start=1):
+                    with st.expander(f"#{rank} {item['Pair']} · {item['Signal']} · Open prediction chart", expanded=(rank == 1)):
                         try:
                             forecast = projection_model(item["Raw"], horizon=12)
-                            pfig = build_projection_chart(item["Raw"], forecast, item["Pair"], interval, trade_plan=item)
-                            st.plotly_chart(pfig, use_container_width=True, key=f"projection_{state_id}_{rank}_{item['Pair']}")
+                            pfig = build_projection_chart(item["Raw"], forecast, item["Pair"], interval)
+                            st.plotly_chart(pfig, use_container_width=True, key=f"top_pick_projection_{interval}_{rank}_{item['Pair']}")
                             pm1, pm2, pm3 = st.columns(3)
-                            pm1.metric("Central scenario", "UP" if forecast["center"][-1] > forecast["price"] else ("DOWN" if forecast["center"][-1] < forecast["price"] else "FLAT"))
+                            pm1.metric("Projected central direction", "UP" if forecast["center"][-1] > forecast["price"] else ("DOWN" if forecast["center"][-1] < forecast["price"] else "FLAT"))
                             pm2.metric("Historical direction hit rate", f"{forecast['hit_rate']:.1f}%" if forecast["hit_rate"] is not None else "Insufficient sample")
                             pm3.metric("Validation forecasts", forecast["samples"])
-                            move_units = abs(float(forecast["center"][-1]) - forecast["price"]) / pip_size(item["Pair"])
-                            st.caption(f"Central scenario move: approximately {move_units:.1f} {unit_word} over {forecast['horizon']} candles. This is a statistical scenario, not a probability of profit.")
+                            move_pips = abs(float(forecast["center"][-1]) - forecast["price"]) / pip_size(item["Pair"])
+                            st.caption(f"Central scenario move: approximately {move_pips:.1f} pips over {forecast['horizon']} candles. Historical validation is a past sample, not a future win probability.")
                         except Exception as exc:
-                            st.warning(f"Prediction chart unavailable: {exc}")
+                            st.warning(f"Prediction chart unavailable for {item['Pair']}: {exc}")
 
-        rows = []
-        for result in results:
-            rows.append({k: result[k] for k in ["Pair", "Signal", "Grade", "Score", "Setup", "Price", "Pressure", "Typical_move_pips", "Risk_pips", "Time"]})
-        frame = pd.DataFrame(rows).rename(columns={
-            "Grade": "Quality", "Score": "Rule-match score", "Setup": "Why it appeared",
-            "Pressure": "RSI pressure (0–100)", "Typical_move_pips": "Typical movement (pips / points)",
-            "Risk_pips": "Stop distance (pips / points)", "Time": "Last candle time"
-        })
-        st.subheader("All scan results")
-        st.dataframe(frame, use_container_width=True, hide_index=True)
-        with st.expander("Economic calendar affecting the scanned instruments", expanded=False):
-            if calendar_error:
-                st.warning(calendar_error)
-            elif not narwhal_key:
-                render_pair_news(GOLD_INSTRUMENT if pairs == [GOLD_INSTRUMENT] else pairs[0], narwhal_key, releases)
+            rows = []
+            for x in results:
+                rows.append({k: x[k] for k in ["Pair","Signal","Grade","Score","Setup","Price","Pressure","Typical_move_pips","Risk_pips","Time"]})
+            frame = pd.DataFrame(rows).rename(columns={
+                "Grade": "Quality level", "Score": "Rule match score", "Setup": "Why it appeared",
+                "Pressure": "Buying/selling pressure (0–100)", "Typical_move_pips": "Usual movement (pips)",
+                "Risk_pips": "Stop distance (pips)", "Time": "Last candle time"
+            })
+            st.subheader("All results, ranked from strongest match")
+            st.dataframe(frame, use_container_width=True, hide_index=True,
+                         column_config={"Price": st.column_config.NumberColumn("Current price", format="%.5f"),
+                                        "Buying/selling pressure (0–100)": st.column_config.NumberColumn(format="%.1f"),
+                                        "Usual movement (pips)": st.column_config.NumberColumn(format="%.1f"),
+                                        "Stop distance (pips)": st.column_config.NumberColumn(format="%.1f")})
+            chart_pair = st.selectbox("Chart pair", [x["Pair"] for x in results], key=f"chart_{interval}")
+            chosen = next(x for x in results if x["Pair"] == chart_pair)
+            st.subheader(f"{chart_pair} · price direction")
+            chart = chosen["Chart"].rename(columns={
+                "close": "Closing price", "EMA20": "Short-term average (20)",
+                "EMA50": "Medium-term average (50)", "EMA200": "Long-term average (200)"
+            })
+            st.line_chart(chart, height=320)
+            with st.expander("What do these numbers mean?"):
+                st.markdown("""
+                - **Buying/selling pressure:** A 0–100 reading of which side has been stronger recently. It is not a prediction. Very high or low readings can mean a move is stretched.
+                - **Typical movement:** About how far the pair has usually moved in one candle, measured in pips. It helps estimate how much room a stop-loss may need.
+                - **Price averages:** Smoothed price lines that help show the general direction over short, medium and longer periods.
+                - **Setup strength:** How many of the scanner's conditions agree. It is **not** the percentage chance of winning.
+                """)
+            csv = frame.to_csv(index=False).encode("utf-8")
+            st.download_button("Download scan CSV", csv, file_name=f"forex_{interval}_scan.csv",
+                               mime="text/csv", key=f"csv_{interval}")
+        elif errors:
+            st.warning("No scan results were produced. Check the OANDA token, account type, environment, and instrument availability.")
+        if errors:
+            with st.expander(f"Provider messages ({len(errors)})"):
+                for e in errors:
+                    st.write("• " + e)
+
+show_scan(tab_intraday, "Intraday setups", "15min")
+show_scan(tab_swing, "Swing setups", "1day")
+
+with tab_gold:
+    st.subheader("XAU/USD · dedicated Gold analysis")
+    st.caption("Gold has separate multi-timeframe rules and OANDA instrument metadata. Signals use completed candles; nothing here places an order.")
+    if not token:
+        st.warning("Enter your OANDA API token in the sidebar to run the Gold analysis.")
+    else:
+        try:
+            gold_spec = get_oanda_instrument_spec("XAU/USD", token, environment)
+            gold_pip = pip_size("XAU/USD", gold_spec)
+            gold_precision = int(gold_spec.get("displayPrecision", 3))
+            st.info(f"OANDA instrument: {gold_spec.get('name', 'XAU_USD')} · pip size: {gold_pip:g} · price precision: {gold_precision} decimals · unit precision: {gold_spec.get('tradeUnitsPrecision', 'account-defined')}")
+        except Exception as exc:
+            gold_spec = None
+            gold_pip = 0.01
+            st.error(f"Could not verify Gold's OANDA contract settings: {exc}. Gold calculations are disabled until account metadata is available.")
+
+        run_gold = st.button("Analyze Gold (M15 + H1 + H4)", type="primary", key="analyze_gold", disabled=gold_spec is None)
+        if run_gold:
+            fetch_candles.clear()
+            fetch_current_quote.clear()
+            with st.spinner("Loading OANDA Gold candles and current bid/ask…"):
+                try:
+                    gold_m15 = fetch_candles("XAU/USD", "15min", token, environment, outputsize=500)
+                    gold_h1 = fetch_candles("XAU/USD", "1hour", token, environment, outputsize=500)
+                    gold_h4 = fetch_candles("XAU/USD", "4hour", token, environment, outputsize=500)
+                    gold_quote = fetch_current_quote("XAU/USD", token, environment)
+                    price_increment = 10.0 ** (-int(gold_spec.get("displayPrecision", 3)))
+                    gold_analysis = analyze_gold(gold_m15, gold_h1, gold_h4, gold_pip, price_increment)
+                    st.session_state["gold_analysis_state"] = {
+                        "analysis": gold_analysis, "m15": gold_m15, "quote": gold_quote,
+                        "spec": gold_spec, "pip": gold_pip, "stamp": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+                    }
+                    st.session_state["gold_analysis_error"] = None
+                except Exception as exc:
+                    st.session_state["gold_analysis_error"] = str(exc)
+
+        if st.session_state.get("gold_analysis_error"):
+            st.error("Gold analysis failed: " + st.session_state["gold_analysis_error"])
+        gold_state = st.session_state.get("gold_analysis_state")
+        if gold_state:
+            ga = gold_state["analysis"]
+            quote = gold_state["quote"]
+            spec = gold_state["spec"]
+            gold_pip = gold_state["pip"]
+            live_mid = float(quote["mid"])
+            a, b, c, dcol = st.columns(4)
+            a.metric("Gold signal", ga["Signal"])
+            b.metric("Rule confluence", f"{ga['Score']}/100", help="Rule-match score, not a probability or expected win rate.")
+            c.metric("Live midpoint", fmt_price("XAU/USD", live_mid, spec))
+            dcol.metric("Live spread", f"{(quote['ask'] - quote['bid']) / gold_pip:.1f} pips")
+            st.caption(f"Analysis generated {gold_state['stamp']} · Last completed M15 candle: {ga['Candle_time']} · OANDA quote time: {quote.get('time', 'not supplied')}")
+            t1, t2, t3 = st.columns(3)
+            t1.metric("H4 trend", ga["H4 trend"])
+            t2.metric("H1 trend", ga["H1 trend"])
+            t3.metric("M15 RSI", f"{ga['RSI']:.1f}")
+            if ga["Signal"] in ("BUY", "SELL"):
+                entry = float(ga["Entry"])
+                executable_side_price = float(quote["ask"] if ga["Signal"] == "BUY" else quote["bid"])
+                label, proximity, dist_pips = gold_entry_proximity(ga["Signal"], executable_side_price, entry, float(ga["ATR"]), gold_pip)
+                st.subheader("Entry proximity")
+                st.progress(int(proximity), text=f"{label} · {proximity:.0f}% proximity · {abs(dist_pips):.1f} pips from trigger")
+                st.warning("The proximity percentage only measures distance to the planned trigger. It is not a probability of a winning trade.")
+                x1, x2, x3, x4 = st.columns(4)
+                x1.metric("Entry trigger", fmt_price("XAU/USD", entry, spec))
+                x2.metric("Stop loss", fmt_price("XAU/USD", float(ga["Stop"]), spec))
+                x3.metric("Target 1 · 2R", fmt_price("XAU/USD", float(ga["Target_1"]), spec))
+                x4.metric("Target 2 · 3R", fmt_price("XAU/USD", float(ga["Target_2"]), spec))
+                risk_cash_gold = capital * risk_pct / 100.0
+                risk_move = abs(entry - float(ga["Stop"]))
+                units_est = risk_cash_gold / risk_move if risk_move > 0 else 0.0
+                units_precision = int(spec.get("tradeUnitsPrecision", 0))
+                units_est = round(units_est, units_precision)
+                min_units = float(spec.get("minimumTradeSize", 1))
+                z1, z2, z3 = st.columns(3)
+                z1.metric("Risk budget", f"${risk_cash_gold:.2f}")
+                z2.metric("Approx. OANDA units", f"{units_est:,.{units_precision}f}")
+                z3.metric("Estimated risk at stop", f"${risk_move * units_est:.2f}")
+                if units_est < min_units:
+                    st.error(f"Calculated size is below OANDA's minimum trade size ({min_units:g} units). Do not force a larger position; reduce risk or skip the setup.")
+                st.caption("Gold USD P/L estimate uses OANDA's price-difference × units convention. Financing, spread, slippage and conversion/fees can change the realized result. Verify the order ticket before trading.")
+                if st.button("＋ Save Gold setup to Trade Tracker", key="save_gold_setup", use_container_width=True):
+                    try:
+                        trade_id = save_trade("XAU/USD", ga["Signal"], entry, float(ga["Stop"]), float(ga["Target_1"]),
+                                              gold_pip, max(10.0, float(ga["ATR_pips"]) * 0.5), "Gold specialist", "; ".join(ga["Notes"]))
+                        st.success(f"Gold setup saved · Trade ID {trade_id}")
+                    except Exception as exc:
+                        st.error(f"Could not save Gold setup: {exc}")
             else:
-                news_instrument = st.selectbox("Choose an instrument for its news", [x["Pair"] for x in results], key=f"news_pair_{state_id}")
-                render_pair_news(news_instrument, narwhal_key, releases)
-        csv = frame.to_csv(index=False).encode("utf-8")
-        st.download_button("Download scan CSV", csv, file_name=f"{state_id}_scan.csv", mime="text/csv", key=f"csv_{state_id}")
+                st.warning("No Gold entry is confirmed. The specialist model requires H4/H1 agreement plus an M15 pullback, momentum and candle confirmation. It is designed to say WAIT rather than force a trade.")
+            st.markdown("**Why the model scored this setup**")
+            for note in ga["Notes"]:
+                st.write("• " + note)
+            st.write(f"Nearby 20-candle support: `{fmt_price('XAU/USD', ga['Support'], spec)}` · resistance: `{fmt_price('XAU/USD', ga['Resistance'], spec)}` · M15 ATR: `{ga['ATR_pips']:.1f} OANDA pips`.")
+
+            hist = gold_state["m15"].tail(120)
+            fig = go.Figure(data=[go.Candlestick(x=hist.index, open=hist.open, high=hist.high, low=hist.low, close=hist.close, name="OANDA XAU/USD")])
+            ind_gold = indicators(hist)
+            if len(ind_gold):
+                fig.add_trace(go.Scatter(x=ind_gold.index, y=ind_gold.EMA20, name="EMA20", line=dict(width=1.3)))
+                fig.add_trace(go.Scatter(x=ind_gold.index, y=ind_gold.EMA50, name="EMA50", line=dict(width=1.3)))
+            if ga["Signal"] in ("BUY", "SELL"):
+                for level, name in [(ga["Entry"], "Entry trigger"), (ga["Stop"], "Stop loss"), (ga["Target_1"], "Target 1"), (ga["Target_2"], "Target 2")]:
+                    fig.add_hline(y=float(level), line_dash="dash", annotation_text=name)
+            fig.update_layout(title="Gold · 15-minute completed candles", template="plotly_dark", height=560, xaxis_rangeslider_visible=False, yaxis_title="USD per troy ounce")
+            st.plotly_chart(fig, use_container_width=True, key="gold_specialist_chart")
+            st.caption("This is a rule-based research tool, not a validated predictive edge. Test it on historical data and OANDA practice before risking live funds. The account-specific instrument metadata, bid/ask spread and units are used for Gold-specific calculations.")
+
+with tab_risk:
+    st.subheader("How much should I trade? — position size calculator")
+    st.write("Enter how far away your stop-loss will be. The calculator estimates a trade size so that a stop-loss would cost about your chosen risk amount. This simplified version is accurate only for pairs where USD is the second currency (for example EUR/USD).")
+    st.markdown("#### Profit target and pip calculator · EUR/USD")
+    p1, p2, p3 = st.columns(3)
+    with p1:
+        calc_lots = st.number_input("Lot size", min_value=0.01, max_value=10.0, value=0.10, step=0.01, key="pip_calc_lots")
+    with p2:
+        calc_profit = st.number_input("Desired profit (USD)", min_value=1.0, max_value=100000.0, value=200.0, step=10.0, key="pip_calc_profit")
+    with p3:
+        calc_sl = st.number_input("Stop loss (pips)", min_value=1.0, max_value=5000.0, value=50.0, step=1.0, key="pip_calc_sl")
+    pip_usd = calc_lots * 10.0  # EUR/USD approximate USD pip value per standard lot
+    required_pips = calc_profit / pip_usd
+    r1, r2, r3 = st.columns(3)
+    r1.metric("Approx. pip value", f"${pip_usd:.2f}/pip")
+    r2.metric("Pips for target", f"{required_pips:.1f}")
+    r3.metric("Loss at stop", f"${calc_sl * pip_usd:.2f}")
+    st.caption("EUR/USD estimate: 1.00 standard lot ≈ $10 per pip; 0.10 lot ≈ $1 per pip. Costs and execution can change results. This calculator is not a position recommendation.")
+    st.divider()
+    pair = st.selectbox("Pair / instrument", ["EUR/USD","GBP/USD","AUD/USD","NZD/USD","USD/JPY","USD/CAD","USD/CHF","XAU/USD"])
+    stop_pips = st.number_input("Distance from entry to stop-loss (pips)", min_value=1.0, max_value=500.0, value=20.0, step=1.0)
+    risk_amount = capital * risk_pct / 100
+    if pair == "XAU/USD":
+        if not token:
+            st.warning("Enter your OANDA token to load Gold's account-specific pip size and unit precision.")
+        else:
+            try:
+                spec = get_oanda_instrument_spec(pair, token, environment)
+                ps = pip_size(pair, spec)
+                stop_price_move = stop_pips * ps
+                units = risk_amount / stop_price_move
+                precision = int(spec.get("tradeUnitsPrecision", 0))
+                units = round(units, precision)
+                st.metric("OANDA Gold units (approx.)", f"{units:,.{precision}f}")
+                st.metric("Gold price move to stop", f"${stop_price_move:.{int(spec.get('displayPrecision', 3))}f} per oz")
+                st.metric("Planned loss at stop", f"${stop_price_move * units:.2f}")
+                st.caption(f"Uses OANDA pipLocation={spec.get('pipLocation')} and tradeUnitsPrecision={precision}. P/L is estimated as price difference × units before spread, slippage and fees.")
+            except Exception as exc:
+                st.error(f"Could not calculate Gold size from OANDA instrument settings: {exc}")
+    elif pair.endswith("/USD"):
+        pip_value_per_standard_lot = 10.0
+        lots = risk_amount / (stop_pips * pip_value_per_standard_lot)
+        units = lots * 100000
+        st.metric("Estimated trade size", f"{lots:.3f} standard lots")
+        st.metric("Approximate units", f"{units:,.0f}")
+        st.caption(f"With {risk_pct:.2f}% risk, the planned loss at the stop is about ${risk_amount:.2f}. Real costs and currency conversion can change the result.")
+    else:
+        st.info("The value of a pip for this pair changes with the exchange rate. This basic calculator does not yet calculate that conversion. Check the pip value with your broker before placing a trade.")
 
 
-show_scan(tab_fx_intra, "Forex intraday setups", "15min", selected_pairs, "fx_intraday")
-show_scan(tab_fx_swing, "Forex swing setups", "1day", selected_pairs, "fx_swing")
-show_scan(tab_gold_intra, "Gold intraday setups · XAU/USD", "15min", [GOLD_INSTRUMENT], "gold_intraday")
-show_scan(tab_gold_swing, "Gold swing setups · XAU/USD", "1day", [GOLD_INSTRUMENT], "gold_swing")
+# Pro prediction chart engine: separate from the existing signal rules and calculators.
+with tab_prediction:
+    st.subheader("Pro prediction chart engine")
+    st.caption("Candlestick history, a central statistical projection, expanding bullish/bearish scenarios, and rolling-origin historical validation.")
+    if not token:
+        st.warning("Add your OANDA live-account API token in the sidebar to use the prediction engine.")
+    else:
+        pc1, pc2, pc3 = st.columns(3)
+        with pc1:
+            pred_pair = st.selectbox("Prediction instrument", PAIRS + ["XAU/USD"], index=0, key="prediction_pair")
+        with pc2:
+            pred_interval_label = st.selectbox("Prediction timeframe", ["15-minute", "Daily"], key="prediction_tf")
+            pred_interval = "15min" if pred_interval_label == "15-minute" else "1day"
+        with pc3:
+            pred_horizon = st.slider("Projection length (candles)", 4, 24, 12, key="prediction_horizon")
+        st.info("The projection is a scenario tool, not a guaranteed price target or a trade signal. It does not place orders.")
+        if st.button("Generate pro projection", type="primary", key="generate_projection"):
+            with st.spinner("Loading completed OANDA candles and validating the model…"):
+                try:
+                    projection_raw = fetch_candles(pred_pair, pred_interval, token, environment, outputsize=500)
+                    projection_result = projection_model(projection_raw, pred_horizon)
+                    pred_spec = get_oanda_instrument_spec(pred_pair, token, environment) if pred_pair == "XAU/USD" else None
+                    pred_pip = pip_size(pred_pair, pred_spec)
+                    st.session_state["latest_projection"] = {
+                        "pair": pred_pair, "interval": pred_interval,
+                        "raw": projection_raw, "result": projection_result, "pip": pred_pip, "spec": pred_spec,
+                    }
+                    st.session_state["projection_error"] = None
+                except Exception as exc:
+                    st.session_state["projection_error"] = str(exc)
+        if st.session_state.get("projection_error"):
+            st.error("Projection could not be generated: " + st.session_state["projection_error"])
+        projection_state = st.session_state.get("latest_projection")
+        if projection_state:
+            f = projection_state["result"]
+            st.caption(f"Latest projection: {projection_state['pair']} · {'15-minute' if projection_state['interval']=='15min' else 'Daily'} candles · based on {len(projection_state['raw'])} completed candles")
+            if projection_state["pair"] != pred_pair or projection_state["interval"] != pred_interval:
+                st.warning("The displayed projection belongs to the last generated pair/timeframe. Press Generate pro projection to refresh it for the current selection.")
+            m1, m2, m3, m4 = st.columns(4)
+            m1.metric("Last completed close", fmt_price(projection_state["pair"], f["price"]))
+            prediction_pip = projection_state.get("pip", pip_size(projection_state["pair"]))
+            m2.metric("ATR per candle", f"{f['atr']/prediction_pip:.1f} pips")
+            m3.metric("Projection horizon", f"{f['horizon']} candles")
+            m4.metric("Historical directional hit rate", f"{f['hit_rate']:.1f}%" if f["hit_rate"] is not None else "Not enough samples", help="Walk-forward historical direction checks; not a probability of profit.")
+            fig = build_projection_chart(projection_state["raw"], f, projection_state["pair"], projection_state["interval"])
+            st.plotly_chart(fig, use_container_width=True)
+            direction = "upward" if f["center"][-1] > f["price"] else "downward" if f["center"][-1] < f["price"] else "flat"
+            st.write(f"**Central scenario:** {direction} drift of approximately {abs(f['center'][-1]-f['price'])/prediction_pip:.1f} pips by the final projected candle.")
+            st.write(f"**Validation sample:** {f['samples']} past rolling-origin forecasts, each checked over {f['eval_horizon']} candles.")
+            st.caption("The shaded band is an ATR-scaled scenario range, not a confidence interval. Historical hit rate measures directional calls in this sample only; it does not predict future win rate or account for spread, slippage, news, or execution.")
+
+
+
+# Historical strategy validation lab. This is deliberately separate from live signals.
+with tab_lab:
+    st.subheader("Historical backtesting & strategy validation")
+    st.caption("Tests the scanner's documented entry rules on completed OANDA candles. Entries occur after the signal candle; costs are user assumptions because this OHLC history does not contain historical bid/ask spreads.")
+    if not token:
+        st.warning("Add your OANDA API token in the sidebar to load historical candles for backtesting.")
+    else:
+        bl1, bl2, bl3 = st.columns(3)
+        with bl1:
+            bt_instrument = st.selectbox("Instrument", PAIRS + ["XAU/USD"], key="bt_instrument")
+        with bl2:
+            bt_bars = st.selectbox("History depth", [1000, 2000, 5000], index=1, format_func=lambda v: f"{v:,} completed candles", key="bt_bars")
+        with bl3:
+            bt_rr = st.select_slider("Take-profit target", options=[1.5, 2.0, 2.5, 3.0], value=2.0, format_func=lambda v: f"{v:g}R", key="bt_rr")
+        bcost1, bcost2, bcost3 = st.columns(3)
+        is_gold_bt = bt_instrument == "XAU/USD"
+        with bcost1:
+            bt_spread = st.number_input("Assumed full spread (pips)", min_value=0.0, max_value=500.0,
+                                         value=20.0 if is_gold_bt else 1.5, step=0.5, key="bt_spread")
+        with bcost2:
+            bt_slippage = st.number_input("Slippage per side (pips)", min_value=0.0, max_value=100.0,
+                                            value=2.0 if is_gold_bt else 0.2, step=0.1, key="bt_slippage")
+        with bcost3:
+            bt_commission = st.number_input("Round-turn commission (pip equivalent)", min_value=0.0, max_value=100.0,
+                                              value=0.0, step=0.1, key="bt_commission")
+        bmore1, bmore2, bmore3 = st.columns(3)
+        with bmore1:
+            bt_risk_cash = st.number_input("Cash risk per trade (USD)", min_value=1.0, max_value=5000.0,
+                                           value=float(max(1.0, risk_cash)), step=1.0, key="bt_risk_cash")
+        with bmore2:
+            bt_hold = st.number_input("Maximum holding candles", min_value=2, max_value=500,
+                                      value=64 if is_gold_bt else 48, step=1, key="bt_hold")
+        with bmore3:
+            bt_holdout = st.slider("Recent holdout sample", min_value=20, max_value=50, value=30, step=5,
+                                   format="%d%%", key="bt_holdout")
+        if is_gold_bt:
+            st.info("Gold test uses the dedicated Gold model: completed H4/H1 trend agreement, M15 pullback/rejection confirmation, then a stop-entry trigger. It requests M15, H1 and H4 history separately.")
+        else:
+            bt_interval_label = st.selectbox("FX strategy timeframe", ["15-minute", "1-hour", "4-hour", "Daily"], index=0, key="bt_interval_label")
+            bt_interval = {"15-minute":"15min", "1-hour":"1hour", "4-hour":"4hour", "Daily":"1day"}[bt_interval_label]
+            st.info("FX test uses the current scanner's EMA trend, RSI, MACD and pullback/breakout conditions. Signal candle must close before entry at the next candle open.")
+        st.warning("Backtest estimates are not live results or guarantees. OHLC bars cannot reveal the exact order in which stop and target traded; when both are touched in one candle, the simulator assumes the stop was hit first. Spread/slippage assumptions materially affect results.")
+        if st.button("Run historical backtest", type="primary", key="run_strategy_backtest"):
+            try:
+                fetch_candles.clear()
+                with st.spinner("Downloading completed OANDA candles and simulating trades…"):
+                    if is_gold_bt:
+                        spec_bt = get_oanda_instrument_spec("XAU/USD", token, environment)
+                        pip_bt = pip_size("XAU/USD", spec_bt)
+                        precision_bt = int(spec_bt.get("displayPrecision", 3))
+                        increment_bt = 10.0 ** (-precision_bt)
+                        m15_bt = fetch_candles("XAU/USD", "15min", token, environment, outputsize=bt_bars)
+                        h1_bt = fetch_candles("XAU/USD", "1hour", token, environment, outputsize=bt_bars)
+                        h4_bt = fetch_candles("XAU/USD", "4hour", token, environment, outputsize=bt_bars)
+                        bt_result = backtest_gold_mtf(m15_bt, h1_bt, h4_bt, pip_bt, increment_bt,
+                                                     reward_risk=float(bt_rr), max_hold_bars=int(bt_hold),
+                                                     spread_pips=float(bt_spread), slippage_per_side_pips=float(bt_slippage),
+                                                     commission_round_turn_pips=float(bt_commission), risk_cash=float(bt_risk_cash))
+                        bt_meta = {"pair":"XAU/USD", "timeframe":"M15 entries · H1/H4 filters", "bars":len(m15_bt), "pip":pip_bt}
+                    else:
+                        raw_bt = fetch_candles(bt_instrument, bt_interval, token, environment, outputsize=bt_bars)
+                        pip_bt = pip_size(bt_instrument)
+                        bt_result = backtest_fx_rules(raw_bt, bt_instrument, pip_bt, reward_risk=float(bt_rr),
+                                                      max_hold_bars=int(bt_hold), spread_pips=float(bt_spread),
+                                                      slippage_per_side_pips=float(bt_slippage),
+                                                      commission_round_turn_pips=float(bt_commission), risk_cash=float(bt_risk_cash))
+                        bt_meta = {"pair":bt_instrument, "timeframe":bt_interval_label, "bars":len(raw_bt), "pip":pip_bt}
+                    bt_split = split_backtest_results(bt_result, float(bt_holdout)/100.0, risk_cash=float(bt_risk_cash))
+                    st.session_state["strategy_lab_error"] = None
+                    st.session_state["strategy_lab_result"] = {"result":bt_result, "split":bt_split, "meta":bt_meta,
+                                                                 "run_at":datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
+                                                                 "settings":{"rr":bt_rr,"spread":bt_spread,"slippage":bt_slippage,"commission":bt_commission,"risk":bt_risk_cash,"hold":bt_hold}}
+            except Exception as exc:
+                st.session_state["strategy_lab_error"] = str(exc)
+                st.session_state.pop("strategy_lab_result", None)
+        if st.session_state.get("strategy_lab_error"):
+            st.error("Backtest failed: " + st.session_state["strategy_lab_error"])
+        lab_state = st.session_state.get("strategy_lab_result")
+        if lab_state:
+            res, split, meta = lab_state["result"], lab_state["split"], lab_state["meta"]
+            st.markdown(f"**{meta['pair']} · {meta['timeframe']} · {meta['bars']:,} completed candles · {res['strategy']}**")
+            st.caption(f"Run: {lab_state['run_at']} · Settings: target {lab_state['settings']['rr']}R, spread {lab_state['settings']['spread']} pips, slippage {lab_state['settings']['slippage']} pips/side, risk ${lab_state['settings']['risk']:.2f} per trade.")
+            allm = split["all"]
+            m1,m2,m3,m4,m5 = st.columns(5)
+            m1.metric("Trades", allm["trades"])
+            m2.metric("Win rate", f"{allm['win_rate']:.1f}%" if allm["win_rate"] is not None else "—")
+            m3.metric("Profit factor", f"{allm['profit_factor']:.2f}" if allm["profit_factor"] is not None and np.isfinite(allm["profit_factor"]) else ("∞" if allm["profit_factor"] == float("inf") else "—"))
+            m4.metric("Expectancy", f"{allm['expectancy_R']:+.2f}R" if allm["expectancy_R"] is not None else "—")
+            m5.metric("Max drawdown", f"{allm['max_drawdown_R']:.2f}R")
+            dev, test = split["development"], split["holdout"]
+            st.subheader("Chronological holdout check")
+            hc1,hc2,hc3,hc4 = st.columns(4)
+            hc1.metric("Earlier sample trades", dev["trades"])
+            hc2.metric("Earlier expectancy", f"{dev['expectancy_R']:+.2f}R" if dev["expectancy_R"] is not None else "—")
+            hc3.metric("Recent holdout trades", test["trades"])
+            hc4.metric("Recent holdout expectancy", f"{test['expectancy_R']:+.2f}R" if test["expectancy_R"] is not None else "—")
+            if test["trades"] < 20:
+                st.warning("The recent holdout has fewer than 20 trades. Treat its statistics as very uncertain; collect more data or broaden the test period.")
+            elif test["expectancy_R"] is not None and test["expectancy_R"] <= 0:
+                st.error("The recent holdout did not show positive expectancy after the selected estimated costs. Do not treat this configuration as validated.")
+            elif test["expectancy_R"] is not None:
+                st.success("The recent holdout has positive historical expectancy under the selected cost assumptions. This is encouraging, not proof of future profitability.")
+            st.caption(f"Holdout starts at {split['cutoff']} when trades are available. The split is chronological; it is not a claim that the model has been optimised or independently audited.")
+            if res["trades"]:
+                tdf = pd.DataFrame(res["trades"])
+                tdf["cumulative_R"] = tdf["net_R"].cumsum()
+                eqfig = go.Figure()
+                eqfig.add_trace(go.Scatter(x=tdf["exit_time"], y=tdf["cumulative_R"], mode="lines+markers", name="Net cumulative R"))
+                eqfig.update_layout(title="Historical trade sequence · cumulative net R", template="plotly_dark", height=360,
+                                    xaxis_title="Exit time", yaxis_title="Cumulative R", margin=dict(l=15,r=15,t=55,b=15))
+                st.plotly_chart(eqfig, use_container_width=True, key="strategy_lab_equity")
+                show_cols = ["signal_time","entry_time","exit_time","direction","entry","stop","target","exit","exit_reason","gross_pips","cost_pips","net_pips","net_R"]
+                tdf_display = tdf[show_cols].copy()
+                st.dataframe(tdf_display, use_container_width=True, hide_index=True)
+                csv_bt = tdf.to_csv(index=False).encode("utf-8")
+                st.download_button("Download backtest trades (CSV)", csv_bt, file_name=f"{meta['pair'].replace('/','_')}_backtest.csv", mime="text/csv", key="download_backtest_trades")
+            else:
+                st.info("No trades met all rules in this historical sample. That is a valid outcome; the system should not force trades.")
+            with st.expander("How to interpret the results"):
+                st.markdown("""
+                - **Win rate:** share of simulated trades with positive net R after the selected estimated costs.
+                - **Profit factor:** total positive R divided by the absolute total negative R.
+                - **Expectancy:** average net R per trade. Positive is better; zero or negative is not a demonstrated edge.
+                - **Maximum drawdown:** largest peak-to-trough decline in cumulative R.
+                - **1R:** the initial stop distance. Dollar results assume the same cash risk on every trade and do not compound.
+                - **Costs:** historical spread is unavailable in this candle request, so the spread, slippage and commission are assumptions you control. Re-run with more conservative costs to stress-test the strategy.
+                - **Limitations:** OHLC-only tests cannot reconstruct intrabar tick order, real fills, rejected orders, financing, market gaps or news execution. Same-bar stop/target conflicts are treated pessimistically.
+                """)
+
+# Trade-duration calculator: estimates a rough holding-time range from the target distance
+# and the recent/entered average movement per candle. It is a planning aid, not a forecast.
+with tab_duration:
+    st.subheader("How long might I stay in this trade?")
+    st.caption(
+        "Estimate a rough time range for price to travel from your entry to your take-profit target. "
+        "The estimate uses the target distance and the pair's usual movement per candle."
+    )
+
+    scan_choices = []
+    for interval_key, interval_name in [("15min", "Intraday · 15-minute candles"), ("1day", "Swing · daily candles")]:
+        for scanned in st.session_state.get(f"results_{interval_key}", []):
+            if scanned.get("Signal") in ("BUY", "SELL") and np.isfinite(scanned.get("Entry", np.nan)):
+                scan_choices.append({
+                    "label": f"{scanned['Pair']} · {scanned['Signal']} · {interval_name} · {scanned['Grade']} grade",
+                    "record": scanned,
+                    "interval_key": interval_key,
+                    "interval_name": interval_name,
+                })
+
+    use_scan = False
+    selected_scan = None
+    if scan_choices:
+        source = st.radio(
+            "Where should the numbers come from?",
+            ["Use a setup from my latest scan", "Enter my own trade details"],
+            horizontal=True,
+            key="duration_source",
+        )
+        use_scan = source == "Use a setup from my latest scan"
+    else:
+        st.info("Run an intraday or swing scan first to use its suggested entry, target and typical movement automatically. You can also enter the numbers manually below.")
+
+    if use_scan:
+        selected_label = st.selectbox(
+            "Choose a scanned setup",
+            [x["label"] for x in scan_choices],
+            key="duration_scan_choice",
+        )
+        selected_scan = next(x for x in scan_choices if x["label"] == selected_label)
+        scanned = selected_scan["record"]
+        pair = scanned["Pair"]
+        interval_key = selected_scan["interval_key"]
+        timeframe_minutes = 15 if interval_key == "15min" else 1440
+        timeframe_label = "15 minutes" if interval_key == "15min" else "1 trading day"
+        atr_pips = float(scanned["Typical_move_pips"])
+        target_choice = st.radio(
+            "Which profit target should I estimate?",
+            ["Target 1 (closer target)", "Target 2 (further target)"],
+            horizontal=True,
+            key="duration_target_choice",
+        )
+        target_price = float(scanned["Target_1"] if target_choice.startswith("Target 1") else scanned["Target_2"])
+        target_distance_pips = abs(target_price - float(scanned["Entry"])) / pip_size(pair)
+        c1, c2, c3 = st.columns(3)
+        c1.metric("Pair and direction", f"{pair} · {scanned['Signal']}")
+        c2.metric("Entry price", fmt_price(pair, float(scanned["Entry"])))
+        c3.metric("Target price", fmt_price(pair, target_price))
+        st.caption(
+            f"Using {timeframe_label} candles. The scanner's recent usual movement is "
+            f"{atr_pips:.1f} pips per candle. Target distance: {target_distance_pips:.1f} pips."
+        )
+    else:
+        c1, c2 = st.columns(2)
+        with c1:
+            pair = st.selectbox("Currency pair", PAIRS + ["XAU/USD"], index=0, key="duration_pair")
+            timeframe_options = {
+                "5 minutes": 5,
+                "15 minutes": 15,
+                "30 minutes": 30,
+                "1 hour": 60,
+                "4 hours": 240,
+                "1 trading day": 1440,
+            }
+            timeframe_label = st.selectbox(
+                "Chart candle size",
+                list(timeframe_options.keys()),
+                index=1,
+                key="duration_timeframe",
+            )
+            timeframe_minutes = timeframe_options[timeframe_label]
+        with c2:
+            target_distance_pips = st.number_input(
+                "Distance from entry to profit target (pips)",
+                min_value=0.1,
+                max_value=10000.0,
+                value=30.0,
+                step=1.0,
+                key="duration_target_pips",
+                help="For example, if your entry is 1.0800 and your target is 1.0830 on EUR/USD, the distance is 30 pips.",
+            )
+            atr_pips = st.number_input(
+                "Usual price movement per candle (pips)",
+                min_value=0.1,
+                max_value=5000.0,
+                value=8.0,
+                step=0.5,
+                key="duration_typical_move",
+                help="Use the scanner's 'usual movement per candle' value where available. It is the average size of movement, not a promise of movement in your trade's direction.",
+            )
+
+    st.markdown("#### How the estimate is calculated")
+    st.write(
+        "A market can move back and forth, so it will not travel toward your target on every candle. "
+        "The calculator shows three planning scenarios: slower progress (25% of usual movement), "
+        "middle progress (50%), and faster progress (75%). These are assumptions, not probabilities."
+    )
+
+    if atr_pips <= 0 or target_distance_pips <= 0 or timeframe_minutes <= 0:
+        st.error("Enter a target distance and usual candle movement greater than zero.")
+    else:
+        slow_bars = target_distance_pips / (atr_pips * 0.25)
+        middle_bars = target_distance_pips / (atr_pips * 0.50)
+        fast_bars = target_distance_pips / (atr_pips * 0.75)
+
+        def describe_holding_time(bars: float, candle_minutes: int) -> str:
+            if candle_minutes == 1440:
+                return f"{bars:.1f} trading days ({bars:.1f} daily candles)"
+            total_minutes = bars * candle_minutes
+            total_hours = total_minutes / 60
+            if total_hours < 1:
+                return f"about {total_minutes:.0f} minutes ({bars:.1f} candles)"
+            if total_hours < 24:
+                return f"about {total_hours:.1f} trading hours ({bars:.1f} candles)"
+            return f"about {total_hours / 24:.1f} 24-hour periods ({bars:.1f} candles)"
+
+        m1, m2, m3 = st.columns(3)
+        m1.metric("Faster-market scenario", describe_holding_time(fast_bars, timeframe_minutes))
+        m2.metric("Middle planning estimate", describe_holding_time(middle_bars, timeframe_minutes))
+        m3.metric("Slower-market scenario", describe_holding_time(slow_bars, timeframe_minutes))
+
+        st.success(
+            f"A practical planning range is roughly {describe_holding_time(fast_bars, timeframe_minutes)} "
+            f"to {describe_holding_time(slow_bars, timeframe_minutes)}. "
+            f"The middle scenario is {describe_holding_time(middle_bars, timeframe_minutes)}."
+        )
+
+        st.markdown("#### Set a time-based review point")
+        default_review_bars = 16 if timeframe_minutes <= 15 else (8 if timeframe_minutes <= 60 else (6 if timeframe_minutes <= 240 else 5))
+        review_bars = st.number_input(
+            f"After how many {timeframe_label} candles should I review the trade if neither target nor stop has been reached?",
+            min_value=1,
+            max_value=500,
+            value=default_review_bars,
+            step=1,
+            key="duration_review_bars",
+        )
+        st.info(
+            "Review reminder: " + describe_holding_time(float(review_bars), timeframe_minutes) +
+            ". At that point, check whether the original reason for entering still holds. This is a review point, "
+            "not an instruction to close automatically."
+        )
+
+        with st.expander("What do these numbers mean?"):
+            st.markdown("""
+            - **Target distance:** How far price must move from your planned entry to reach your profit target.
+            - **Usual movement per candle:** How much the pair has typically moved during one candle. The scanner uses ATR for this figure.
+            - **Candle:** One bar on your chart. A 15-minute candle represents 15 minutes; a daily candle represents one trading day.
+            - **Middle estimate:** A planning example that assumes price makes progress toward the target equal to half its usual candle movement on average.
+            - **Review point:** A time to check whether the trade still makes sense. It is not a guaranteed exit time.
+            """)
+
+    st.warning(
+        "Important: this calculator cannot know how long a trade will actually take. Price may reach the stop-loss first, "
+        "move sideways, or never reach the target. Use your stop-loss and trading plan—not this time estimate—to control risk. "
+        "Weekend closures, news, spreads and changing volatility can make the actual holding time longer or shorter."
+    )
+
+# Saved ideas and manually entered positions. Live quotes are refreshed while the app is open.
+with tab_tracker:
+    st.subheader("Saved Trades & Live Trade Tracker")
+    st.caption("Save scanner ideas, monitor entry distance, record actual fills, track open P/L and keep a trade journal. Saving a setup never places an OANDA order.")
+    try:
+        init_trade_db()
+        trades = get_trades()
+    except Exception as exc:
+        trades = []
+        st.error(f"Trade database could not be opened: {exc}. Check that the app's storage directory is writable or set TRADES_DB_PATH to a persistent volume.")
+
+    with st.expander("＋ Add a trade manually", expanded=not bool(trades)):
+        with st.form("manual_trade_form", clear_on_submit=True):
+            mc1, mc2, mc3 = st.columns(3)
+            with mc1:
+                manual_pair = st.selectbox("Instrument", PAIRS + ["XAU/USD"], key="manual_pair")
+                manual_direction = st.selectbox("Direction", ["BUY", "SELL"], key="manual_direction")
+            with mc2:
+                manual_entry = st.number_input("Planned entry price", min_value=0.0, value=0.0, format="%.6f", key="manual_entry", help="Enter the price for the selected instrument.")
+                manual_stop = st.number_input("Stop-loss price", min_value=0.0, value=0.0, format="%.6f", key="manual_stop")
+            with mc3:
+                manual_target = st.number_input("Take-profit price", min_value=0.0, value=0.0, format="%.6f", key="manual_target")
+                manual_zone = st.number_input("Entry proximity zone (pips)", min_value=0.1, max_value=10000.0, value=10.0, step=1.0, key="manual_zone")
+            manual_notes = st.text_input("Reason / notes", key="manual_notes")
+            manual_submit = st.form_submit_button("Save trade idea", type="primary")
+            if manual_submit:
+                try:
+                    manual_spec = get_oanda_instrument_spec(manual_pair, token, environment) if manual_pair == "XAU/USD" and token else None
+                    manual_pip = pip_size(manual_pair, manual_spec)
+                    if min(manual_entry, manual_stop, manual_target) <= 0:
+                        st.error("Enter positive entry, stop-loss and take-profit prices.")
+                    elif manual_direction == "BUY" and not (manual_stop < manual_entry < manual_target):
+                        st.error("For a BUY, use Stop < Entry < Target.")
+                    elif manual_direction == "SELL" and not (manual_target < manual_entry < manual_stop):
+                        st.error("For a SELL, use Target < Entry < Stop.")
+                    else:
+                        tid = save_trade(manual_pair, manual_direction, manual_entry, manual_stop, manual_target, manual_pip, manual_zone, "Manual", manual_notes)
+                        st.success(f"Saved trade idea #{tid}.")
+                        st.rerun()
+                except Exception as exc:
+                    st.error(f"Could not save trade: {exc}")
+
+    trades = get_trades() if not st.session_state.get("trade_db_error") else trades
+    open_count = sum(t["status"] == "OPEN" for t in trades)
+    watch_count = sum(t["status"] in ("WATCHING", "ENTRY_REACHED") for t in trades)
+    closed_count = sum(t["status"] == "CLOSED" for t in trades)
+    sm1, sm2, sm3 = st.columns(3)
+    sm1.metric("Watching setups", watch_count)
+    sm2.metric("Open trades", open_count)
+    sm3.metric("Closed trades", closed_count)
+    if trades:
+        all_trades_csv = pd.DataFrame(trades).to_csv(index=False).encode("utf-8")
+        st.download_button("Download full saved-trades backup (CSV)", all_trades_csv, file_name="forex_all_saved_trades.csv", mime="text/csv", key="download_all_saved_trades")
+
+    refresh_col, note_col = st.columns([1, 3])
+    with refresh_col:
+        refresh_trades = st.button("↻ Refresh live prices", type="primary", key="refresh_saved_trades")
+    with note_col:
+        st.caption("Live prices are fetched from OANDA when you refresh this page. The app must be running; this tracker does not monitor markets while the app/server is stopped.")
+    if refresh_trades:
+        fetch_current_quote.clear()
+
+    if not trades:
+        st.info("No trades saved yet. Use 'Save this setup' on a scanner pick, 'Save Gold setup', or add a trade manually.")
+    else:
+        live_quotes = {}
+        for t in trades:
+            try:
+                if token and t["status"] != "CLOSED":
+                    live_quotes[t["id"]] = fetch_current_quote(t["pair"], token, environment)
+            except Exception as exc:
+                live_quotes[t["id"]] = {"error": str(exc)}
+
+        for t in trades:
+            with st.container(border=True):
+                title_cols = st.columns([2, 1, 1, 1])
+                title_cols[0].markdown(f"**#{t['id']} · {t['pair']} · {t['direction']}**")
+                title_cols[1].metric("Status", t["status"].replace("_", " "))
+                title_cols[2].metric("Planned entry", fmt_price(t["pair"], float(t["planned_entry"])))
+                title_cols[3].metric("Target", fmt_price(t["pair"], float(t["target"])) if t["target"] is not None else "—")
+                quote = live_quotes.get(t["id"])
+                if quote and "error" not in quote:
+                    live_executable = quote_for_trade(t["pair"], t["direction"], quote)
+                    st.caption(f"OANDA quote: bid {fmt_price(t['pair'], quote['bid'])} · ask {fmt_price(t['pair'], quote['ask'])} · updated {quote.get('time', 'time unavailable')}")
+                    if t["status"] in ("WATCHING", "ENTRY_REACHED"):
+                        entry_side_price = float(quote["ask"] if t["direction"] == "BUY" else quote["bid"])
+                        label, pct, dist = get_entry_proximity(t["direction"], entry_side_price, t["planned_entry"], t["pip_size"], t["entry_zone_pips"])
+                        st.progress(int(pct), text=f"Entry proximity: {pct:.0f}% · {label} · {dist:.1f} pips away")
+                        if label == "Entry level passed — review; do not chase":
+                            st.warning("The planned entry level has been crossed. Re-check the setup rather than chasing price.")
+                        elif pct >= 75:
+                            st.success("Price is close to the planned entry zone.")
+                    elif t["status"] == "OPEN" and t["actual_entry"] is not None and float(t["units"]) > 0:
+                        exit_px = live_executable
+                        pnl_quote = (exit_px - float(t["actual_entry"])) * float(t["units"]) * (1 if t["direction"] == "BUY" else -1)
+                        quote_ccy = "USD" if t["pair"] == "XAU/USD" else t["pair"].split("/")[1]
+                        pips_now = ((exit_px - float(t["actual_entry"])) / float(t["pip_size"])) * (1 if t["direction"] == "BUY" else -1)
+                        pm1, pm2 = st.columns(2)
+                        pm1.metric("Unrealized P/L", f"{pnl_quote:+.2f} {quote_ccy}")
+                        pm2.metric("Move since entry", f"{pips_now:+.1f} pips")
+                        stop_touched = t["stop"] is not None and ((t["direction"] == "BUY" and exit_px <= float(t["stop"])) or (t["direction"] == "SELL" and exit_px >= float(t["stop"])))
+                        target_touched = t["target"] is not None and ((t["direction"] == "BUY" and exit_px >= float(t["target"])) or (t["direction"] == "SELL" and exit_px <= float(t["target"])))
+                        if stop_touched:
+                            st.error("Live quote is at or beyond the planned stop-loss level. Verify your broker position immediately; this tracker does not close it.")
+                        elif target_touched:
+                            st.success("Live quote is at or beyond the planned take-profit level. Verify your broker position; this tracker does not close it.")
+                        if quote_ccy != "USD":
+                            st.caption("P/L is shown in the instrument's quote currency, not USD. Currency conversion is not applied in this tracker view.")
+                elif quote and "error" in quote:
+                    st.warning(f"Live quote unavailable: {quote['error']}")
+                elif t["status"] == "CLOSED":
+                    st.caption("Closed trade journal record.")
+                else:
+                    st.caption("Enter an OANDA token and refresh to see the live price and entry distance.")
+
+                st.caption(f"Source: {t['source']} · Saved: {t['created_at']} · Notes: {t['notes'] or '—'}")
+                if t["status"] in ("WATCHING", "ENTRY_REACHED"):
+                    with st.form(f"open_trade_form_{t['id']}"):
+                        oc1, oc2, oc3 = st.columns(3)
+                        with oc1:
+                            fill_default = float(t["planned_entry"])
+                            actual_fill = st.number_input("Actual fill price", min_value=0.000001, value=fill_default, format="%.6f", key=f"fill_{t['id']}")
+                        with oc2:
+                            actual_units = st.number_input("Position units (not lots)", min_value=0.0, value=10000.0, step=1000.0, key=f"units_{t['id']}")
+                            st.caption("For major FX pairs, 10,000 units is usually 0.10 standard lot. Use the exact units shown by OANDA.")
+                        with oc3:
+                            actual_notes = st.text_input("Update notes", value=t["notes"] or "", key=f"notes_{t['id']}")
+                        open_submit = st.form_submit_button("Mark as OPEN (record actual fill)")
+                        if open_submit:
+                            if actual_units <= 0:
+                                st.error("Enter position units greater than zero.")
+                            else:
+                                update_trade(t["id"], status="OPEN", actual_entry=float(actual_fill), units=float(actual_units), opened_at=datetime.now(timezone.utc).isoformat(), notes=actual_notes)
+                                st.success("Trade marked OPEN. No order was sent to OANDA.")
+                                st.rerun()
+                elif t["status"] == "OPEN":
+                    with st.form(f"close_trade_form_{t['id']}"):
+                        exit_default = float(quote_for_trade(t["pair"], t["direction"], quote)) if quote and "error" not in quote else float(t["actual_entry"] or t["planned_entry"])
+                        close_price = st.number_input("Exit price when closing", min_value=0.000001, value=exit_default, format="%.6f", key=f"exit_{t['id']}")
+                        close_submit = st.form_submit_button("Close and journal this trade")
+                        if close_submit:
+                            update_trade(t["id"], status="CLOSED", exit_price=float(close_price), closed_at=datetime.now(timezone.utc).isoformat())
+                            st.success("Trade closed in the journal. No order was sent to OANDA.")
+                            st.rerun()
+                if st.button("Delete saved record", key=f"delete_trade_{t['id']}"):
+                    delete_trade(t["id"])
+                    st.rerun()
+
+        closed = [t for t in trades if t["status"] == "CLOSED" and t["actual_entry"] is not None and t["exit_price"] is not None and float(t["units"]) > 0]
+        if closed:
+            journal_rows = []
+            for t in closed:
+                pnl = (float(t["exit_price"]) - float(t["actual_entry"])) * float(t["units"]) * (1 if t["direction"] == "BUY" else -1)
+                ccy = "USD" if t["pair"] == "XAU/USD" else t["pair"].split("/")[1]
+                journal_rows.append({"ID":t["id"], "Instrument":t["pair"], "Direction":t["direction"], "Units":t["units"], "Entry":t["actual_entry"], "Exit":t["exit_price"], "P/L":round(pnl,2), "P/L currency":ccy, "Source":t["source"], "Notes":t["notes"]})
+            st.subheader("Closed-trade journal")
+            st.dataframe(pd.DataFrame(journal_rows), use_container_width=True, hide_index=True)
+            csv_journal = pd.DataFrame(journal_rows).to_csv(index=False).encode("utf-8")
+            st.download_button("Download trade journal CSV", csv_journal, file_name="forex_trade_journal.csv", mime="text/csv")
+
 
 st.divider()
 st.markdown("""
 <div class="note">
 <b>Important:</b> The A/B/C/D grade is a setup-strength score, not a win probability. Forex is leveraged and can lose more quickly than expected.
-Economic events are provided by the Narwhal economic-release calendar (not a breaking-headline feed); coverage, scheduled times and consensus values may be incomplete or indicative.
-The position-size estimate uses OANDA quote-currency conversion for forex pairs. Gold sizing is deliberately not guessed because contract/unit specifications must be confirmed for your OANDA account.
-Market prices and spreads are specific to OANDA and may differ from other brokers. Check spreads, swaps, commissions, execution slippage and live prices before trading.
+The scanner does not yet account for your broker's exact spread, swaps, commissions, execution slippage, or all scheduled economic releases.
+Market prices and spreads are specific to OANDA and may differ from other brokers. Check the selected account environment and confirm prices before trading.
 The scanner reads OANDA market data only; it does not place, modify or close orders.
 </div>
 """, unsafe_allow_html=True)

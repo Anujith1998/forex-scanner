@@ -53,13 +53,22 @@ st.markdown("""
 </div>
 """, unsafe_allow_html=True)
 
-def oanda_token_value():
-    typed = st.session_state.get("oanda_token", "").strip()
+def _streamlit_secret(name: str, default: str = "") -> str:
     try:
-        saved = st.secrets.get("OANDA_ACCESS_TOKEN", "")
+        return str(st.secrets.get(name, default) or "").strip()
     except Exception:
-        saved = ""
-    return typed or saved
+        return default
+
+
+def oanda_token_value():
+    typed = str(st.session_state.get("oanda_token", "") or "").strip()
+    # Secrets configured by the hosting platform take precedence over the local DB.
+    return typed or _streamlit_secret("OANDA_ACCESS_TOKEN") or get_saved_api_setting("OANDA_ACCESS_TOKEN")
+
+
+def narwhal_api_key_value():
+    typed = str(st.session_state.get("narwhal_api_key", "") or "").strip()
+    return typed or _streamlit_secret("NARWHAL_API_KEY") or get_saved_api_setting("NARWHAL_API_KEY")
 
 
 def oanda_environment_value():
@@ -235,6 +244,47 @@ def init_trade_db():
             source TEXT NOT NULL DEFAULT 'Manual', notes TEXT DEFAULT '',
             created_at TEXT NOT NULL, opened_at TEXT, closed_at TEXT, exit_price REAL
         )""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS app_settings (
+            setting_name TEXT PRIMARY KEY,
+            setting_value TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )""")
+        conn.commit()
+        # Restrict local database permissions where the operating system supports it.
+        try:
+            os.chmod(DB_PATH, 0o600)
+        except OSError:
+            pass
+
+
+def get_saved_api_setting(name: str) -> str:
+    try:
+        init_trade_db()
+        with _db_connect() as conn:
+            row = conn.execute(
+                "SELECT setting_value FROM app_settings WHERE setting_name=?", (name,)
+            ).fetchone()
+            return str(row["setting_value"]) if row else ""
+    except Exception:
+        return ""
+
+
+def save_api_setting(name: str, value: str) -> None:
+    init_trade_db()
+    with _db_connect() as conn:
+        conn.execute(
+            "INSERT INTO app_settings(setting_name, setting_value, updated_at) VALUES(?,?,?) "
+            "ON CONFLICT(setting_name) DO UPDATE SET setting_value=excluded.setting_value, "
+            "updated_at=excluded.updated_at",
+            (name, value, datetime.now(timezone.utc).isoformat()),
+        )
+        conn.commit()
+
+
+def delete_api_setting(name: str) -> None:
+    init_trade_db()
+    with _db_connect() as conn:
+        conn.execute("DELETE FROM app_settings WHERE setting_name=?", (name,))
         conn.commit()
 
 def save_trade(pair, direction, entry, stop, target, pip, zone_pips, source, notes=''):
@@ -933,15 +983,65 @@ with st.sidebar:
     st.selectbox("OANDA environment", ["practice", "live"], index=1,
                  format_func=lambda x: "Practice / demo" if x == "practice" else "Live account",
                  key="oanda_environment",
-                 help="Set to Live because you use a live OANDA account. The scanner only reads market data and does not place orders.")
-    st.text_input("OANDA API access token", type="password", key="oanda_token",
-                  help="Paste your OANDA personal access token. Prefer Streamlit Secrets for a deployed app.")
+                 help="Choose the environment that matches your OANDA token. The scanner reads market data and does not place orders.")
+
+    # Populate saved credentials once per session before creating the input widgets.
+    if "oanda_token" not in st.session_state:
+        st.session_state["oanda_token"] = (
+            _streamlit_secret("OANDA_ACCESS_TOKEN") or get_saved_api_setting("OANDA_ACCESS_TOKEN")
+        )
+    if "narwhal_api_key" not in st.session_state:
+        st.session_state["narwhal_api_key"] = (
+            _streamlit_secret("NARWHAL_API_KEY") or get_saved_api_setting("NARWHAL_API_KEY")
+        )
+
+    with st.expander("🔐 API keys & connections", expanded=True):
+        st.text_input(
+            "OANDA API access token", type="password", key="oanda_token",
+            help="Your OANDA personal access token. Use Streamlit Secrets for the most secure hosted setup."
+        )
+        st.text_input(
+            "Narwhal API key", type="password", key="narwhal_api_key",
+            help="Your Narwhal key for the economic-calendar/news provider. This field saves the key for later use."
+        )
+        if st.button("💾 Save API keys", key="save_api_credentials", use_container_width=True):
+            saved_count = 0
+            oanda_to_save = str(st.session_state.get("oanda_token", "") or "").strip()
+            narwhal_to_save = str(st.session_state.get("narwhal_api_key", "") or "").strip()
+            try:
+                if oanda_to_save:
+                    save_api_setting("OANDA_ACCESS_TOKEN", oanda_to_save)
+                    saved_count += 1
+                if narwhal_to_save:
+                    save_api_setting("NARWHAL_API_KEY", narwhal_to_save)
+                    saved_count += 1
+                if saved_count:
+                    st.success(f"Saved {saved_count} API key(s) in the app's local settings database.")
+                else:
+                    st.warning("Enter at least one API key before saving.")
+            except Exception as exc:
+                st.error(f"Could not save API keys: {exc}")
+        if st.button("Clear locally saved API keys", key="clear_api_credentials", use_container_width=True):
+            try:
+                delete_api_setting("OANDA_ACCESS_TOKEN")
+                delete_api_setting("NARWHAL_API_KEY")
+                st.session_state["oanda_token"] = ""
+                st.session_state["narwhal_api_key"] = ""
+                st.success("Locally saved API keys cleared. Keys configured in Streamlit Secrets remain active.")
+                st.rerun()
+            except Exception as exc:
+                st.error(f"Could not clear saved API keys: {exc}")
+        st.caption("Local database storage is not encrypted. Do not commit forex_trades.db to GitHub. For a hosted app, use Streamlit Secrets or a persistent private volume.")
+
     token = oanda_token_value()
+    narwhal_key = narwhal_api_key_value()
     environment = oanda_environment_value()
     if token:
-        st.caption("OANDA token entered · account ID will be detected automatically")
+        st.caption("OANDA token available · account ID will be detected automatically")
     else:
-        st.caption("Add your OANDA live-account API token to enable market-data scans")
+        st.caption("Add and save your OANDA API token to enable market-data scans")
+    if narwhal_key:
+        st.caption("Narwhal API key available")
     st.divider()
     capital = st.number_input("Account capital (USD)", min_value=50.0, max_value=1000000.0,
                               value=1000.0, step=50.0)
@@ -977,7 +1077,7 @@ def show_scan(tab, label, interval):
             - **A/B/C/D grade:** A summary of how many scanner rules agree. It is not a win rate or a probability of profit.
             """)
         if not token:
-            st.warning("Add your OANDA live-account API token in the sidebar to use the currency scanner. The trade-duration calculator works without an API token.")
+            st.warning("Add your OANDA API token under Scanner controls → API keys & connections, then select Save API keys. The trade-duration calculator works without an API token.")
             st.markdown("""
             1. Sign in to your existing [OANDA account](https://www.oanda.com/).
             2. Open OANDA Hub → Trading Tools → OANDA API (or Manage API Access).

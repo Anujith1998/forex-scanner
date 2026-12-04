@@ -445,9 +445,17 @@ def analyze(pair: str, raw: pd.DataFrame, timeframe: str):
         entry = stop = target1 = target2 = np.nan
 
     ps = pip_size(pair)
+    trend_bias = "BULLISH" if uptrend else "BEARISH" if downtrend else "NEUTRAL"
+    momentum_bias = "BULLISH" if bullish_momentum else "BEARISH" if bearish_momentum else "NEUTRAL"
+    entry_context = "20-bar breakout" if (breakout_long if direction == "BUY" else breakout_short if direction == "SELL" else False) else (
+        "EMA20 pullback area" if (near_ema_long if direction == "BUY" else near_ema_short if direction == "SELL" else False) else "No entry trigger"
+    )
     return {
         "Pair": pair, "Signal": direction, "Grade": grade, "Score": int(score),
-        "Setup": setup, "Price": price, "Pressure": rsi, "Typical_move_pips": atr/ps,
+        "Setup": setup, "Price": price, "Pressure": rsi, "RSI": rsi,
+        "Trend_bias": trend_bias, "Momentum_bias": momentum_bias, "Entry_context": entry_context,
+        "EMA20": float(row.EMA20), "EMA50": float(row.EMA50), "EMA200": float(row.EMA200),
+        "Typical_move_pips": atr/ps,
         "Entry": entry, "Stop": stop, "Target_1": target1, "Target_2": target2,
         "Risk_pips": stop_dist/ps, "Time": d.index[-1],
         "Chart": d[["close", "EMA20", "EMA50", "EMA200"]].tail(120),
@@ -616,32 +624,41 @@ def projection_model(raw: pd.DataFrame, horizon: int = 12):
     upper = center + spread
     lower = center - spread
 
-    # Rolling-origin validation: each forecast is generated from past candles only.
-    # Trend direction is inferred from a 20-candle least-squares slope.
-    closes = raw.close.astype(float).to_numpy()
-    eval_horizon = min(horizon, 12)
-    start = max(210, len(closes) - 150)
+    # Validate the SAME blended-drift formula used above, at rolling historical
+    # origins. The previous version tested a different 20-bar linear-slope rule,
+    # so its displayed hit rate did not validate the plotted central projection.
+    eval_horizon = min(max(1, int(horizon)), 12)
+    start = max(30, len(d) - 150)
     predictions, actuals, abs_errors = [], [], []
-    x = np.arange(20, dtype=float)
-    for idx in range(start, len(closes) - eval_horizon, 2):
-        window = closes[idx - 20:idx]
-        if len(window) != 20 or not np.isfinite(window).all():
+    for idx in range(start, len(d) - eval_horizon, 2):
+        hist = d.iloc[:idx + 1]
+        origin = hist.iloc[-1]
+        origin_price = float(origin.close)
+        origin_atr = float(origin.ATR)
+        if not np.isfinite(origin_atr) or origin_atr <= 0:
             continue
-        slope = float(np.polyfit(x, window, 1)[0])
-        future_return = float(closes[idx + eval_horizon] - closes[idx])
-        if abs(future_return) <= 1e-12:
+        origin_recent = hist.close.pct_change().dropna().tail(8)
+        recent_component = float(origin_recent.mean() * origin_price) if len(origin_recent) else 0.0
+        ema_component = float((origin.EMA20 - origin.EMA50) / 20.0)
+        origin_drift = 0.65 * recent_component + 0.35 * ema_component
+        origin_drift = float(np.clip(origin_drift, -0.25 * origin_atr, 0.25 * origin_atr))
+        predicted_change = origin_drift * eval_horizon
+        future_change = float(d.close.iloc[idx + eval_horizon] - origin_price)
+        if abs(predicted_change) <= 1e-12 or abs(future_change) <= 1e-12:
             continue
-        predictions.append(1 if slope > 0 else -1 if slope < 0 else 0)
-        actuals.append(1 if future_return > 0 else -1)
-        abs_errors.append(abs(future_return))
+        predictions.append(1 if predicted_change > 0 else -1)
+        actuals.append(1 if future_change > 0 else -1)
+        abs_errors.append(abs(future_change))
 
-    valid = [(a, b) for a, b in zip(predictions, actuals) if a != 0]
-    hit_rate = (sum(a == b for a, b in valid) / len(valid) * 100) if valid else None
+    hit_rate = (sum(p == a for p, a in zip(predictions, actuals)) / len(predictions) * 100.0) if predictions else None
+    scenario_direction = "UP" if drift > 1e-12 else "DOWN" if drift < -1e-12 else "FLAT"
     return {
         "price": price, "atr": atr, "drift": drift, "center": center,
         "upper": upper, "lower": lower, "horizon": horizon,
-        "hit_rate": hit_rate, "samples": len(valid),
+        "direction": scenario_direction,
+        "hit_rate": hit_rate, "samples": len(predictions),
         "eval_horizon": eval_horizon,
+        "validation_method": "Same blended recent-drift + EMA-drift formula as the central projection",
         "mean_abs_move": float(np.mean(abs_errors)) if abs_errors else None,
         "history": d.tail(120),
     }
@@ -1091,7 +1108,7 @@ def show_scan(tab, label, interval):
         with c1:
             go = st.button(f"Scan {label}", type="primary", key=f"scan_{interval}", use_container_width=True)
         with c2:
-            st.caption("Manual scans only. Refresh when you want a new snapshot; this avoids burning API credits in the background.")
+            st.caption("Manual snapshot only—no background monitoring or automatic refresh. Swing scans use completed daily candles; Intraday scans use completed 15-minute candles.")
         state_key = f"results_{interval}"
         errors_key = f"errors_{interval}"
         if go:
@@ -1121,17 +1138,39 @@ def show_scan(tab, label, interval):
                 st.success(f"{a_count} high-quality setup(s) matched the scanner rules. Check trading costs, news and the live price before considering a trade.")
             else:
                 st.info("Some possible setups appeared, but none met the highest quality level. Treat them as watchlist candidates.")
-            st.subheader("Top 3 trade picks · with prediction charts")
+            st.warning(
+                "Snapshot only: scans are manual, and the Swing scanner uses completed DAILY candles. "
+                "A signal can remain unchanged during the day until you run another scan; it is not a live alert. "
+                "Re-scan before reviewing a setup."
+            )
+            st.subheader("Top 3 scanner candidates · with independent projection check")
             top_picks = actionable[:3]
             if not top_picks:
                 st.info("No BUY or SELL setups are confirmed right now. Prediction charts will appear here when qualifying picks are found.")
             else:
-                st.caption("Ranked by scanner rule-match score. Charts show completed OANDA candles, a statistical central projection and an ATR-scaled scenario range. These are scenarios, not guaranteed outcomes.")
+                st.caption("Ranked by scanner rule-match score, not win probability. Each candidate is checked against a separate central scenario; disagreements are flagged for review instead of being presented as agreement.")
+                forecast_map = {}
+                forecast_errors = {}
+                for candidate in top_picks:
+                    try:
+                        forecast_map[candidate["Pair"]] = projection_model(candidate["Raw"], horizon=12)
+                    except Exception as exc:
+                        forecast_errors[candidate["Pair"]] = str(exc)
                 cards = st.columns(len(top_picks))
                 for rank, (col, item) in enumerate(zip(cards, top_picks), start=1):
                     with col:
                         color = "good" if item["Signal"] == "BUY" else "bad"
                         st.markdown(f"**#{rank} {item['Pair']}** · <span class='{color}'>{item['Signal']}</span>", unsafe_allow_html=True)
+                        card_forecast = forecast_map.get(item["Pair"])
+                        if card_forecast:
+                            card_direction = card_forecast["direction"]
+                            card_conflict = (item["Signal"] == "SELL" and card_direction == "UP") or (item["Signal"] == "BUY" and card_direction == "DOWN")
+                            if card_conflict:
+                                st.error(f"CONFLICT — projection {card_direction}; treat this {item['Signal']} as WAIT")
+                            else:
+                                st.caption(f"Central scenario: {card_direction}")
+                        elif item["Pair"] in forecast_errors:
+                            st.warning("Projection unavailable; signal not cross-checked")
                         st.markdown(f"**{item['Grade']} · {item['Score']}/100 strength**")
                         st.caption(item["Setup"])
                         st.write(f"Entry: `{fmt_price(item['Pair'], item['Entry'])}`")
@@ -1151,15 +1190,38 @@ def show_scan(tab, label, interval):
                 for rank, item in enumerate(top_picks, start=1):
                     with st.expander(f"#{rank} {item['Pair']} · {item['Signal']} · Open prediction chart", expanded=(rank == 1)):
                         try:
-                            forecast = projection_model(item["Raw"], horizon=12)
+                            if item["Pair"] in forecast_errors:
+                                raise ValueError(forecast_errors[item["Pair"]])
+                            forecast = forecast_map[item["Pair"]]
                             pfig = build_projection_chart(item["Raw"], forecast, item["Pair"], interval)
                             st.plotly_chart(pfig, use_container_width=True, key=f"top_pick_projection_{interval}_{rank}_{item['Pair']}")
                             pm1, pm2, pm3 = st.columns(3)
-                            pm1.metric("Projected central direction", "UP" if forecast["center"][-1] > forecast["price"] else ("DOWN" if forecast["center"][-1] < forecast["price"] else "FLAT"))
-                            pm2.metric("Historical direction hit rate", f"{forecast['hit_rate']:.1f}%" if forecast["hit_rate"] is not None else "Insufficient sample")
+                            scenario_direction = forecast["direction"]
+                            scanner_direction = item["Signal"]
+                            conflict = (scanner_direction == "SELL" and scenario_direction == "UP") or (scanner_direction == "BUY" and scenario_direction == "DOWN")
+                            pm1.metric("Central scenario direction", scenario_direction)
+                            pm2.metric("Matched-model historical hit rate", f"{forecast['hit_rate']:.1f}%" if forecast["hit_rate"] is not None else "Insufficient sample")
                             pm3.metric("Validation forecasts", forecast["samples"])
                             move_pips = abs(float(forecast["center"][-1]) - forecast["price"]) / pip_size(item["Pair"])
-                            st.caption(f"Central scenario move: approximately {move_pips:.1f} pips over {forecast['horizon']} candles. Historical validation is a past sample, not a future win probability.")
+                            if conflict:
+                                st.error(
+                                    f"DIRECTION CONFLICT — scanner says {scanner_direction}, but the central scenario points {scenario_direction}. "
+                                    "Treat this candidate as WAIT; do not enter from this signal alone."
+                                )
+                            elif scenario_direction == "FLAT":
+                                st.warning("The scanner has a directional setup, but the central scenario is flat. Treat this as unconfirmed.")
+                            else:
+                                st.info(f"Scanner and central scenario both point {scanner_direction}. This is agreement between two rulesets, not proof of an edge.")
+                            st.caption(
+                                f"Scanner filters: trend {item['Trend_bias'].lower()} · MACD momentum {item['Momentum_bias'].lower()} · "
+                                f"RSI {item['RSI']:.1f} · entry context: {item['Entry_context']}. "
+                                f"Central scenario move: approximately {move_pips:.1f} pips over {forecast['horizon']} candles."
+                            )
+                            st.caption(
+                                "The hit rate now replays the same blended-drift formula used for this central line. "
+                                "It is a historical directional check only—not a win probability, expected return, or guarantee. "
+                                "The shaded band is an ATR-scaled scenario range, not a confidence interval."
+                            )
                         except Exception as exc:
                             st.warning(f"Prediction chart unavailable for {item['Pair']}: {exc}")
 
